@@ -1,0 +1,151 @@
+<UserControl x:Class="OledLens.Views.TestBenchView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:OledLens.Controls">
+    <Grid Margin="20,18,20,14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Grid Grid.Row="0" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="OLED Text Readability Test Bench" FontSize="20" FontWeight="Bold" />
+                <TextBlock Text="Compare Applied vs Draft DirectWrite rendering side-by-side across fringing stress patterns, code, and size waterfalls."
+                           FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0" />
+            </StackPanel>
+            <ComboBox Grid.Column="1" Width="220" ItemsSource="{Binding Monitors}" SelectedItem="{Binding SelectedMonitor, Mode=TwoWay}">
+                <ComboBox.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding FriendlyName}" />
+                    </DataTemplate>
+                </ComboBox.ItemTemplate>
+            </ComboBox>
+        </Grid>
+
+        <!-- Controls Toolbar -->
+        <Border Grid.Row="1" Style="{StaticResource CardStyle}" Padding="12" Margin="0,0,0,12">
+            <StackPanel>
+                <WrapPanel Margin="0,0,0,8">
+                    <TextBlock Text="Test Mode:" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBMode" Margin="0,0,6,4" Content="Fringing Stress"
+                                 IsChecked="{Binding TestBenchRenderMode, Converter={StaticResource EnumEquals}, ConverterParameter=FringingStress}" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBMode" Margin="0,0,6,4" Content="Code &amp; UI"
+                                 IsChecked="{Binding TestBenchRenderMode, Converter={StaticResource EnumEquals}, ConverterParameter=CodeSnippet}" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBMode" Margin="0,0,6,4" Content="Size Waterfall"
+                                 IsChecked="{Binding TestBenchRenderMode, Converter={StaticResource EnumEquals}, ConverterParameter=Waterfall}" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBMode" Margin="0,0,16,4" Content="Custom Paragraph"
+                                 IsChecked="{Binding TestBenchRenderMode, Converter={StaticResource EnumEquals}, ConverterParameter=Paragraph}" />
+
+                    <TextBlock Text="Background:" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBTheme" Margin="0,0,5,4" Content="#121418"
+                                 IsChecked="{Binding PreviewTheme, Converter={StaticResource EnumEquals}, ConverterParameter=DarkCharcoal}" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBTheme" Margin="0,0,5,4" Content="#000000"
+                                 IsChecked="{Binding PreviewTheme, Converter={StaticResource EnumEquals}, ConverterParameter=PureBlack}" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBTheme" Margin="0,0,5,4" Content="#1E1E1E"
+                                 IsChecked="{Binding PreviewTheme, Converter={StaticResource EnumEquals}, ConverterParameter=VsCodeDark}" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBTheme" Margin="0,0,5,4" Content="#F5F5F7"
+                                 IsChecked="{Binding PreviewTheme, Converter={StaticResource EnumEquals}, ConverterParameter=LightSoft}" />
+                    <RadioButton Style="{StaticResource PillRadioStyle}" GroupName="TBTheme" Margin="0,0,12,4" Content="#FFFFFF"
+                                 IsChecked="{Binding PreviewTheme, Converter={StaticResource EnumEquals}, ConverterParameter=PureWhite}" />
+
+                    <ComboBox Width="155" Margin="0,0,8,4" ItemsSource="{Binding AvailableFonts}" SelectedItem="{Binding PreviewFontFamily, Mode=TwoWay}" />
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,4">
+                        <Slider Width="85" Minimum="10" Maximum="22" TickFrequency="1" IsSnapToTickEnabled="True" Value="{Binding PreviewFontSize, Mode=TwoWay}" />
+                        <TextBlock Text="{Binding PreviewFontSize, StringFormat={}{0:0}px}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="6,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                </WrapPanel>
+
+                <TextBox Text="{Binding CustomSampleText, UpdateSourceTrigger=PropertyChanged}"
+                         AcceptsReturn="True"
+                         Height="48"
+                         FontSize="12"
+                         Visibility="{Binding TestBenchRenderMode, Converter={StaticResource EnumToVis}, ConverterParameter=Paragraph}" />
+            </StackPanel>
+        </Border>
+
+        <!-- Side-by-Side Applied vs Draft Canvases -->
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column="0" Style="{StaticResource CardStyle}" Padding="12">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Top" Text="Currently Applied in Windows" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,8" />
+                    <Border BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="7" ClipToBounds="True">
+                        <controls:DirectWriteCanvas x:Name="AppliedBenchCanvas"
+                                                    Renderer="{Binding PreviewRenderer}"
+                                                    FontSettings="{Binding SelectedMonitor.AppliedSettings}"
+                                                    FontFamilyName="{Binding PreviewFontFamily}"
+                                                    FontSizeDip="{Binding PreviewFontSize}"
+                                                    ThemeMode="{Binding PreviewTheme}"
+                                                    RenderMode="{Binding TestBenchRenderMode}"
+                                                    SampleText="{Binding CustomSampleText}"
+                                                    LoupeZoom="8" />
+                    </Border>
+                </DockPanel>
+            </Border>
+
+            <Border Grid.Column="2" Style="{StaticResource CardStyle}" Padding="12" BorderBrush="{StaticResource AccentBrush}">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Top" Text="Draft Profile (Live Preview)" FontSize="13.5" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,8" />
+                    <Border BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="7" ClipToBounds="True">
+                        <controls:DirectWriteCanvas x:Name="DraftBenchCanvas"
+                                                    Renderer="{Binding PreviewRenderer}"
+                                                    FontSettings="{Binding SelectedMonitor.DraftSettings}"
+                                                    FontFamilyName="{Binding PreviewFontFamily}"
+                                                    FontSizeDip="{Binding PreviewFontSize}"
+                                                    ThemeMode="{Binding PreviewTheme}"
+                                                    RenderMode="{Binding TestBenchRenderMode}"
+                                                    SampleText="{Binding CustomSampleText}"
+                                                    LoupeZoom="8" />
+                    </Border>
+                </DockPanel>
+            </Border>
+        </Grid>
+
+        <!-- Bottom 8x Dual Loupe -->
+        <Border Grid.Row="3" Style="{StaticResource CardStyle}" Padding="12" Margin="0,12,0,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0">
+                    <TextBlock Text="Applied 8× Loupe (hover left canvas)" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                    <Border BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Background="#000000" ClipToBounds="True">
+                        <Image Source="{Binding ElementName=AppliedBenchCanvas, Path=LoupeBitmap}"
+                               Width="308" Height="112" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                    </Border>
+                </StackPanel>
+
+                <StackPanel Grid.Column="2">
+                    <TextBlock Text="Draft 8× Loupe (hover right canvas)" FontSize="11.5" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,4" />
+                    <Border BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Background="#000000" ClipToBounds="True">
+                        <Image Source="{Binding ElementName=DraftBenchCanvas, Path=LoupeBitmap}"
+                               Width="308" Height="112" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                    </Border>
+                </StackPanel>
+
+                <StackPanel Grid.Column="3" Margin="18,0,0,0" VerticalAlignment="Center">
+                    <TextBlock Text="How to read the 8× Subpixel Loupe" FontSize="13" FontWeight="SemiBold" />
+                    <TextBlock Text="• QD-OLED / WOLED: Look for clean neutral gray (R=G=B) pixel edges in the Draft loupe rather than colored cyan/red/magenta fringes.&#x0a;• Click either canvas to lock or unlock the magnifier target."
+                               FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,5,0,0" />
+                </StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

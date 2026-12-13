@@ -1,0 +1,287 @@
+name: Build & Signed Release (OledLens)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+      publish_release:
+        description: 'Publish artifacts to GitHub Releases'
+        type: boolean
+        required: false
+        default: true
+      require_signed:
+        description: 'Fail if Windows Authenticode signing secrets are missing or invalid'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-sign-win:
+    runs-on: windows-latest
+    outputs:
+      win_sign_mode: ${{ steps.win_sign.outputs.win_sign_mode }}
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Sync version in OledLens.csproj from release tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          $ver = ($env:RELEASE_TAG -replace '^v', '')
+          if ($ver -match '^(\d+\.\d+\.\d+)') {
+            $baseVer = $Matches[1]
+            $csproj = "src/OledLens/OledLens.csproj"
+            $text = [System.IO.File]::ReadAllText((Resolve-Path $csproj).Path, [System.Text.Encoding]::UTF8)
+            $text = [regex]::Replace($text, '<Version>[^<]+</Version>', "<Version>$baseVer</Version>")
+            [System.IO.File]::WriteAllText((Resolve-Path $csproj).Path, $text, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "Synced OledLens.csproj version to $baseVer"
+          }
+
+      - name: Prefetch NSIS & Azure Trusted Signing module
+        shell: pwsh
+        env:
+          PREFETCH_AZURE: ${{ secrets.AZURE_ENDPOINT != '' }}
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress | Out-Null
+          }
+          if ($env:PREFETCH_AZURE -eq 'true') {
+            try { Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null } catch {}
+            Install-Module -Name TrustedSigning -MinimumVersion 0.5.0 -Force -Repository PSGallery -Scope CurrentUser
+          }
+
+      - name: Build & Run Unit Tests (Release)
+        run: |
+          dotnet build OledLens.sln -c Release
+          dotnet test OledLens.sln -c Release --no-build --verbosity normal
+
+      - name: Publish single-file self-contained win-x64 executable
+        run: |
+          dotnet publish src/OledLens/OledLens.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false -p:AllowedReferenceRelatedFileExtensions=none -o publish
+
+      - name: Package NSIS Installer & Authenticode Sign (Azure Trusted Signing)
+        id: win_sign
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          REQUIRE_SIGNED: ${{ github.event_name != 'workflow_dispatch' || inputs.require_signed == true }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_ENDPOINT: ${{ secrets.AZURE_ENDPOINT }}
+          AZURE_CODE_SIGNING_ACCOUNT: ${{ secrets.AZURE_CODE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+          AZURE_PUBLISHER_NAME: ${{ secrets.AZURE_PUBLISHER_NAME }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rawVer = ($env:RELEASE_TAG -replace '^v', '')
+          $ver = if ($rawVer -match '^(\d+\.\d+\.\d+)') { $Matches[1] } else { "1.0.0" }
+          New-Item -ItemType Directory -Force -Path "release" | Out-Null
+
+          $builtExe = (Resolve-Path "publish/OledLens.exe").Path
+          $portableExe = Join-Path (Resolve-Path "release").Path "OledLens-Portable-$ver-win-x64.exe"
+          $setupExe = Join-Path (Resolve-Path "release").Path "OledLens-Setup-$ver-win-x64.exe"
+
+          $hasAzure = (@(
+            $env:AZURE_TENANT_ID,
+            $env:AZURE_CLIENT_ID,
+            $env:AZURE_CLIENT_SECRET,
+            $env:AZURE_ENDPOINT,
+            $env:AZURE_CODE_SIGNING_ACCOUNT,
+            $env:AZURE_CERT_PROFILE,
+            $env:AZURE_PUBLISHER_NAME
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -eq 7
+          $hasPfx = (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK)) -and (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD))
+
+          if ($env:REQUIRE_SIGNED -eq 'true' -and -not $hasAzure -and -not $hasPfx) {
+            Write-Error "Signing credentials (AZURE_* Trusted Signing secrets or WIN_CSC_LINK/WIN_CSC_KEY_PASSWORD) are not configured on kabronkline/oledlens."
+            exit 1
+          }
+
+          function Invoke-WinSign([string]$targetPath, [string]$desc) {
+            if ($hasAzure) {
+              if (-not (Get-Module -ListAvailable -Name TrustedSigning | Where-Object { $_.Version -ge [version]"0.5.0" })) {
+                try { Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null } catch {}
+                Install-Module -Name TrustedSigning -MinimumVersion 0.5.0 -Force -Repository PSGallery -Scope CurrentUser
+              }
+              Import-Module TrustedSigning
+              Invoke-TrustedSigning `
+                -Endpoint $env:AZURE_ENDPOINT `
+                -CodeSigningAccountName $env:AZURE_CODE_SIGNING_ACCOUNT `
+                -CertificateProfileName $env:AZURE_CERT_PROFILE `
+                -TimestampRfc3161 "http://timestamp.acs.microsoft.com" `
+                -TimestampDigest "SHA256" `
+                -FileDigest "SHA256" `
+                -Description $desc `
+                -DescriptionUrl "https://github.com/kabronkline/oledlens" `
+                -Files $targetPath
+            } elseif ($hasPfx) {
+              $pfxPath = Join-Path $env:RUNNER_TEMP "win-sign.pfx"
+              $b64 = ($env:WIN_CSC_LINK -replace '^data:[^;]+;base64,', '') -replace '\s+', ''
+              [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($b64))
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+                Where-Object { $_.FullName -match '\\x64\\' } |
+                Sort-Object FullName |
+                Select-Object -Last 1 -ExpandProperty FullName
+              if (-not $signtool) { throw "signtool.exe not found" }
+              & $signtool sign /f $pfxPath /p $env:WIN_CSC_KEY_PASSWORD /fd sha256 /tr "http://timestamp.digicert.com" /td sha256 /d $desc /du "https://github.com/kabronkline/oledlens" $targetPath
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+            }
+          }
+
+          if ($hasAzure -or $hasPfx) {
+            Write-Host "Signing OledLens.exe before staging Portable & Setup..."
+            Invoke-WinSign $builtExe "OledLens iPhone Camera OLED Calibrator"
+          }
+
+          Copy-Item $builtExe $portableExe -Force
+
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress | Out-Null
+            $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          & $makensis "/DVERSION=$ver" "/DEXE_PATH=$builtExe" "/DOUT_FILE=$setupExe" "installer/OledLens.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+
+          if ($hasAzure) {
+            Write-Host "Signing NSIS Setup installer via Azure Trusted Signing..."
+            Invoke-WinSign $setupExe "OledLens iPhone Camera OLED Calibrator Installer"
+            "win_sign_mode=azure" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } elseif ($hasPfx) {
+            Write-Host "Signing NSIS Setup installer via PFX..."
+            Invoke-WinSign $setupExe "OledLens iPhone Camera OLED Calibrator Installer"
+            Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:RUNNER_TEMP "win-sign.pfx")
+            "win_sign_mode=pfx" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "win_sign_mode=none" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Verify Windows Authenticode signatures
+        shell: pwsh
+        env:
+          REQUIRE_SIGNED: ${{ github.event_name != 'workflow_dispatch' || inputs.require_signed == true }}
+        run: |
+          if ($env:REQUIRE_SIGNED -ne 'true') {
+            $modeCheck = "${{ steps.win_sign.outputs.win_sign_mode }}"
+            if ($modeCheck -eq 'none') {
+              Write-Host "Skipping Authenticode verification (unsigned dry-run)."
+              exit 0
+            }
+          }
+          $files = @((Get-Item "publish/OledLens.exe")) + @(Get-ChildItem "release/*.exe")
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            Write-Host ("{0}: Status={1} Subject={2} Timestamp={3}" -f $file.Name, $sig.Status, $sig.SignerCertificate.Subject, $sig.TimeStamperCertificate.Subject)
+            if ($sig.Status -ne "Valid") {
+              Write-Error ("Invalid Authenticode signature on {0}: {1} ({2})" -f $file.FullName, $sig.Status, $sig.StatusMessage)
+              exit 1
+            }
+            if ($null -eq $sig.TimeStamperCertificate) {
+              Write-Error ("Missing RFC 3161 timestamp on {0}" -f $file.FullName)
+              exit 1
+            }
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-builds
+          path: |
+            release/*.exe
+
+  publish-release:
+    needs: [build-sign-win]
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release == true }}
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" src-checkout
+
+      - name: Download Windows EXE artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-builds
+          path: artifacts
+
+      - name: Generate source archives & SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          git -C src-checkout archive --format=zip --prefix="OledLens-${VERSION}-source/" HEAD > "artifacts/OledLens-${VERSION}-source.zip"
+          git -C src-checkout archive --format=tar.gz --prefix="OledLens-${VERSION}-source/" HEAD > "artifacts/OledLens-${VERSION}-source.tar.gz"
+          cp src-checkout/SECURITY.md artifacts/SECURITY.md
+          (cd artifacts && sha256sum OledLens-*.exe OledLens-*.zip OledLens-*.tar.gz > SHA256SUMS.txt)
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Generate SLSA Build Provenance Attestations
+        if: ${{ github.event.repository.private != true }}
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            artifacts/*.exe
+            artifacts/*.zip
+            artifacts/*.tar.gz
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          WIN_SIGN_MODE: ${{ needs.build-sign-win.outputs.win_sign_mode }}
+        run: |
+          case "${WIN_SIGN_MODE:-}" in
+            azure)
+              SIGN_NOTE="Authenticode Signed via Microsoft Azure Trusted Signing by Kabron Kline (RFC 3161 SHA-256 timestamped)."
+              ;;
+            pfx)
+              SIGN_NOTE="Authenticode Signed (SHA-256 timestamped)."
+              ;;
+            *)
+              SIGN_NOTE="Unsigned CI build."
+              ;;
+          esac
+          NOTES_FILE="$(mktemp)"
+          printf "OledLens Windows 11 OLED Calibrator (Zero-TLS USB iPhone Camera Workflow). %s\n\n### Downloads\n- **Installer**: \`OledLens-Setup-*.exe\` (recommended, includes Start Menu & Desktop shortcuts + uninstaller)\n- **Portable**: \`OledLens-Portable-*.exe\` (standalone single-file executable)\n\n### SHA256SUMS.txt\n\`\`\`\n%s\n\`\`\`\n" "$SIGN_NOTE" "$(cat artifacts/SHA256SUMS.txt)" > "$NOTES_FILE"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$RELEASE_TAG" artifacts/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "OledLens $RELEASE_TAG" \
+              --notes-file "$NOTES_FILE"
+          fi
+          rm -f "$NOTES_FILE"

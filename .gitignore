@@ -1,0 +1,19 @@
+# Build artifacts
+bin/
+obj/
+publish/
+publish-check/
+release/
+TestResults/
+*.user
+*.suo
+*.vsidx
+.vs/
+
+# Secrets & certificates
+*.pfx
+*.p12
+*.snk
+*.key
+.env
+.env.*

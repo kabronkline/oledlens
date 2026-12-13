@@ -1,0 +1,17 @@
+<UserControl x:Class="OledLens.Controls.DirectWriteCanvas"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True"
+             ClipToBounds="True"
+             Background="Transparent">
+    <Grid>
+        <Image x:Name="PreviewImage"
+               Stretch="None"
+               HorizontalAlignment="Left"
+               VerticalAlignment="Top"
+               RenderOptions.BitmapScalingMode="NearestNeighbor"
+               SnapsToDevicePixels="True"
+               UseLayoutRounding="True" />
+    </Grid>
+</UserControl>

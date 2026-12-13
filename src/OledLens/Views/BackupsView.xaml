@@ -1,0 +1,182 @@
+<UserControl x:Class="OledLens.Views.BackupsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:models="clr-namespace:OledLens.Models">
+    <Grid Margin="20,18,20,14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <StackPanel Grid.Row="0" Margin="0,0,0,14">
+            <TextBlock Text="Backups, One-Click Restore &amp; Registry Inspector" FontSize="20" FontWeight="Bold" />
+            <TextBlock Text="OledLens automatically captured your original Windows font settings on first launch and stores all profiles locally."
+                       FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0" />
+        </StackPanel>
+
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
+            <StackPanel>
+                <!-- Original Snapshot Card -->
+                <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource SuccessBrush}" Margin="0,0,0,14">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border Padding="7,2" CornerRadius="4" Background="#133329" Margin="0,0,10,0">
+                                    <TextBlock Text="ORIGINAL SNAPSHOT" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource SuccessBrush}" />
+                                </Border>
+                                <TextBlock Text="{Binding OriginalBackup.Name, FallbackValue='Original Windows Settings'}" FontSize="15" FontWeight="Bold" />
+                            </StackPanel>
+                            <TextBlock FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,5,0,0">
+                                <Run Text="Captured: " />
+                                <Run Text="{Binding OriginalBackup.CreatedLocalFormatted, Mode=OneWay}" />
+                                <Run Text=" · Displays captured: " />
+                                <Run Text="{Binding OriginalBackup.DisplayCount, Mode=OneWay}" />
+                            </TextBlock>
+                        </StackPanel>
+                        <Button Grid.Column="1"
+                                Content="Restore Original Windows Settings"
+                                Command="{Binding RestoreOriginalCommand}"
+                                VerticalAlignment="Center" />
+                    </Grid>
+                </Border>
+
+                <!-- Save / Import Profile Bar -->
+                <Border Style="{StaticResource CardStyle}" Margin="0,0,0,14">
+                    <StackPanel>
+                        <TextBlock Text="Saved Profiles" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10" />
+                        <Grid Margin="0,0,0,12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox Text="{Binding NewBackupName, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="Optional profile name (e.g., 'LG WOLED Coding Profile')" />
+                            <Button Grid.Column="1"
+                                    Style="{StaticResource PrimaryButtonStyle}"
+                                    Content="Save Current Settings"
+                                    Command="{Binding SaveBackupCommand}"
+                                    Margin="10,0,8,0" />
+                            <Button Grid.Column="2"
+                                    Content="Import JSON..."
+                                    Click="ImportBackup_Click" />
+                        </Grid>
+
+                        <ItemsControl ItemsSource="{Binding Backups}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="{x:Type models:SettingsBackup}">
+                                    <Border Style="{StaticResource ElevatedCardStyle}" Margin="0,0,0,8">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" />
+                                                <TextBlock FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0">
+                                                    <Run Text="Saved: " /><Run Text="{Binding CreatedLocalFormatted, Mode=OneWay}" />
+                                                    <Run Text=" · Displays: " /><Run Text="{Binding DisplayCount, Mode=OneWay}" />
+                                                </TextBlock>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Button Content="Restore"
+                                                        Command="{Binding DataContext.RestoreBackupCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}"
+                                                        Margin="0,0,6,0" />
+                                                <Button Content="Export..."
+                                                        Click="ExportBackup_Click"
+                                                        Tag="{Binding}"
+                                                        Margin="0,0,6,0" />
+                                                <Button Style="{StaticResource DangerButtonStyle}"
+                                                        Content="Delete"
+                                                        Command="{Binding DataContext.DeleteBackupCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </Border>
+
+                <!-- Registry Inspector -->
+                <Border Style="{StaticResource CardStyle}">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="Windows Registry Inspector (Read-Only Live View)" FontSize="15" FontWeight="SemiBold" />
+                                <TextBlock Text="Shows exact values currently stored under HKCU\SOFTWARE\Microsoft\Avalon.Graphics and HKCU\Control Panel\Desktop."
+                                           FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Content="Clear HKCU Overrides (Factory Default)"
+                                        Command="{Binding ClearHkcuOverridesCommand}"
+                                        Margin="0,0,8,0"
+                                        ToolTip="Deletes HKCU Avalon.Graphics overrides for the selected display so HKLM or Windows defaults apply." />
+                                <Button Content="Refresh" Click="RefreshRegistry_Click" />
+                            </StackPanel>
+                        </Grid>
+
+                        <DataGrid ItemsSource="{Binding RegistryEntries}"
+                                  AutoGenerateColumns="False"
+                                  IsReadOnly="True"
+                                  CanUserAddRows="False"
+                                  CanUserDeleteRows="False"
+                                  HeadersVisibility="Column"
+                                  GridLinesVisibility="Horizontal"
+                                  HorizontalGridLinesBrush="{StaticResource BorderSubtleBrush}"
+                                  Background="{StaticResource BgWindowBrush}"
+                                  Foreground="{StaticResource TextPrimaryBrush}"
+                                  RowBackground="{StaticResource BgWindowBrush}"
+                                  AlternatingRowBackground="{StaticResource BgSurfaceBrush}"
+                                  BorderBrush="{StaticResource BorderSubtleBrush}"
+                                  BorderThickness="1"
+                                  MaxHeight="340">
+                            <DataGrid.ColumnHeaderStyle>
+                                <Style TargetType="DataGridColumnHeader">
+                                    <Setter Property="Background" Value="{StaticResource BgElevatedBrush}" />
+                                    <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+                                    <Setter Property="FontWeight" Value="SemiBold" />
+                                    <Setter Property="Padding" Value="10,7" />
+                                    <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}" />
+                                    <Setter Property="BorderThickness" Value="0,0,0,1" />
+                                </Style>
+                            </DataGrid.ColumnHeaderStyle>
+                            <DataGrid.CellStyle>
+                                <Style TargetType="DataGridCell">
+                                    <Setter Property="Padding" Value="10,6" />
+                                    <Setter Property="BorderThickness" Value="0" />
+                                </Style>
+                            </DataGrid.CellStyle>
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Scope" Binding="{Binding Scope}" Width="110" />
+                                <DataGridTextColumn Header="Registry Key" Binding="{Binding KeyPath}" Width="350" />
+                                <DataGridTextColumn Header="Value Name" Binding="{Binding ValueName}" Width="210" />
+                                <DataGridTextColumn Header="Data" Binding="{Binding ValueData}" Width="*" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Per-App OLED Text Reference -->
+                <Border Style="{StaticResource CardStyle}" Margin="0,14,0,0">
+                    <StackPanel>
+                        <TextBlock Text="Per-App OLED Rendering Reference" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8" />
+                        <TextBlock FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
+                                   Text="• Chrome / Edge / Electron: Follow PRIMARY display PixelStructure &amp; EnhancedContrastLevel (restart required for contrast/gamma; ClearType toggle refreshes live).&#x0a;• VS Code: Open 'Preferences: Configure Runtime Arguments' (argv.json) and add &quot;disable-lcd-text&quot;: true.&#x0a;• Firefox: Uses primary display; override via about:config → gfx.font_rendering.cleartype_params.* (when Windows ClearType is enabled).&#x0a;• Windows Terminal: Set &quot;antialiasingMode&quot;: &quot;grayscale&quot; in profiles.defaults (default).&#x0a;• WinUI 3 / Windows Settings: Always renders grayscale (no user toggle needed).&#x0a;• HDR Mode: Piecewise sRGB lifts faint antialiasing edges; lower Gamma (1.40–1.55) or consider community sRGB-to-Gamma-2.2 HDR ICC calibration." />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>
