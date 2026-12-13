@@ -8,78 +8,80 @@ using OledLens.Views;
 
 namespace OledLens.ViewModels;
 
-public enum WizardStep
+public enum CalibrationWizardStep
 {
     Connect = 0,
-    Align = 1,
+    Prepare = 1,
     Capture = 2,
     Results = 3,
     Applied = 4
 }
 
+/// <summary>
+/// Orchestrates the 5-step guided iPhone OLED font &amp; OSD calibration flow over plain HTTP + USB DCIM.
+/// </summary>
 public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposable, IDisposable
 {
-    private readonly MainViewModel _parent;
+    private readonly MainViewModel _mainVm;
     private readonly IFontRegistryService _registryService;
     private readonly IDdcCiMonitorService _ddcService;
     private readonly IUsbIphoneImporter _usbImporter;
-    private readonly LocalCertificateAuthorityService _caService;
-    private readonly OpticalReadabilityAnalyzer _analyzer;
-    private readonly CalibrationOptimizerEngine _optimizer;
+    private readonly OpticalReadabilityAnalyzer _analyzer = new();
+    private readonly CalibrationOptimizerEngine _engine = new();
     private readonly PhoneCameraServer _server;
 
     private OpticalTargetWindow? _targetWindow;
-    private CancellationTokenSource? _sweepCts;
-    private TaskCompletionSource<PhoneCaptureReceivedEventArgs>? _awaitingCaptureTcs;
-    private long? _awaitingTriggerId;
+    private CalibrationWizardStep _currentStep = CalibrationWizardStep.Connect;
 
-    private WizardStep _currentStep = WizardStep.Connect;
     private bool _isServerRunning;
-    private bool _useHttpsQr = true;
-    private bool _showCaProfileQr;
-    private string _httpUrl = "Starting...";
-    private string _httpsUrl = "Starting...";
-    private BitmapImage? _qrCodeBitmap;
-    private string _phoneConnectionText = "Waiting for iPhone to scan QR code...";
-    private string _phoneActiveLens = "Not connected";
-
-    // Local Windows CNG CA lifecycle (installable & removable directly in wizard)
-    private bool _isWindowsCaTrusted;
-    private string _caTrustStatusText = "Checking Local CA trust status...";
-    private bool _autoRemoveCaOnExit;
-
-    // USB WPD status (secondary/fallback photo pull)
-    private bool _isUsbUnlocked;
-    private string _usbStatusText = "Checking USB iPhone connection...";
-
-    // Live alignment telemetry from iPhone HUD
     private bool _isPhoneConnected;
-    private bool _isPhoneAligned;
-    private bool _alignFrameOk;
-    private bool _alignDistanceOk;
-    private bool _alignLevelOk;
-    private bool _alignFocusOk;
-    private bool _alignSteadyOk;
-    private string _alignGuidanceText = "Scan the QR code with your iPhone, then point it at the 4 colored corner markers";
-    private BitmapImage? _livePhonePreviewBitmap;
-    private bool _isPhoneRecording;
-    private int _recordedVideosCount;
+    private string _httpUrl = string.Empty;
+    private string _phoneConnectionText = "Waiting for iPhone — scan QR with iPhone Camera (plain HTTP, zero cert prompts).";
+    private BitmapSource? _qrCodeBitmap;
+
+    private bool _isUsbUnlocked;
+    private string _usbStatusText = "Checking USB iPhone status...";
+
+    private SweepPreset _selectedSweepPreset = SweepPreset.QuickOledSweep;
+    private bool _includeHardwareInSweep = true;
+    private bool _autoAdvanceAfterCapture = true;
+    private bool _isSessionActive;
 
     private MonitorHardwareSettings _originalHardware = new();
     private MonitorHardwareSettings _draftHardware = new();
-    private bool _includeHardwareInSweep = true;
-    private SweepPreset _selectedSweepPreset = SweepPreset.QuickOledSweep;
-    private int _activeCandidateIndex;
-    private bool _isSweepRunning;
-    private string _sweepStatusText = "Ready — line up your iPhone until all 5 indicators turn green.";
-    private double _sweepProgressPercent;
-    private string _sweepStepSummary = string.Empty;
 
-    private OptimizationLeaderboardEntry? _bestEntry;
-    private OptimizationLeaderboardEntry? _selectedComparisonEntry;
+    private DisplayFontSettings? _preSessionOsSettings;
+    private GlobalFontSmoothingSettings? _preSessionGlobalSettings;
+    private MonitorHardwareSettings? _preSessionHardwareSettings;
+
+    private int _activeCandidateIndex;
+    private CalibrationCandidateConfig? _activeCandidate;
+    private string _sweepStatusText = "Ready — select Sweep Depth and start guided calibration.";
+    private string _sweepStepSummary = "Not started";
+    private double _sweepProgressPercent;
+
+    private CapturedSampleResult? _lastCapturedSample;
+    private BitmapSource? _lastCaptureThumbnail;
+    private bool _qualityFramedOk;
+    private bool _qualityFocusOk;
+    private bool _qualityShutterOk;
+    private bool _qualityExposureOk;
+    private bool _lastCaptureAllGood;
+    private string _captureGuidanceText = "Point your iPhone camera at the 4 corner markers and snap a photo.";
+
     private CapturedSampleResult? _baselineSample;
-    private string _recommendationSummary = "Capture at least 2 configurations to calculate the best human-eye settings.";
-    private string _appliedSummaryText = string.Empty;
+    private OptimizationLeaderboardEntry? _selectedComparisonEntry;
+    private OptimizationLeaderboardEntry? _winningEntry;
+    private string _recommendationSummary = "Capture photos across candidate configs to compute the ranked OLED recommendation.";
+    private string _appliedSummaryText = "No configuration applied from the wizard yet.";
+
+    public MonitorInfoModel? SelectedMonitor => _mainVm.SelectedMonitor;
+    public DirectWritePreviewRenderer PreviewRenderer => _mainVm.PreviewRenderer;
+
+    public DisplayFontSettings ActiveDisplaySettings =>
+        ActiveCandidate?.DisplaySettings
+        ?? _mainVm.SelectedMonitor?.DraftSettings
+        ?? new DisplayFontSettings();
 
     public ObservableCollection<CalibrationCandidateConfig> SweepCandidates { get; } = [];
     public ObservableCollection<CapturedSampleResult> CapturedSamples { get; } = [];
@@ -92,38 +94,32 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         SweepPreset.SingleCurrentConfig
     ];
 
-    public DirectWritePreviewRenderer PreviewRenderer => _parent.PreviewRenderer;
-    public MonitorInfoModel? SelectedMonitor => _parent.SelectedMonitor;
-    public IReadOnlyList<MonitorInfoModel> Monitors => _parent.Monitors;
-
-    public WizardStep CurrentStep
+    public CalibrationWizardStep CurrentStep
     {
         get => _currentStep;
-        set
+        private set
         {
             if (SetProperty(ref _currentStep, value))
             {
-                OnPropertyChanged(nameof(WizardStepIndex));
                 OnPropertyChanged(nameof(IsStepConnect));
+                OnPropertyChanged(nameof(IsStepPrepare));
                 OnPropertyChanged(nameof(IsStepAlign));
                 OnPropertyChanged(nameof(IsStepCapture));
                 OnPropertyChanged(nameof(IsStepAlignOrCapture));
                 OnPropertyChanged(nameof(IsStepResults));
                 OnPropertyChanged(nameof(IsStepApplied));
-                RefreshCaTrustStatus();
-                SyncServerAndTargetWindow();
-                RaiseCommands();
+                SyncServerMetadata();
             }
         }
     }
 
-    public int WizardStepIndex => (int)CurrentStep;
-    public bool IsStepConnect => CurrentStep == WizardStep.Connect;
-    public bool IsStepAlign => CurrentStep == WizardStep.Align;
-    public bool IsStepCapture => CurrentStep == WizardStep.Capture;
-    public bool IsStepAlignOrCapture => CurrentStep is WizardStep.Align or WizardStep.Capture;
-    public bool IsStepResults => CurrentStep == WizardStep.Results;
-    public bool IsStepApplied => CurrentStep == WizardStep.Applied;
+    public bool IsStepConnect => CurrentStep == CalibrationWizardStep.Connect;
+    public bool IsStepPrepare => CurrentStep == CalibrationWizardStep.Prepare;
+    public bool IsStepAlign => CurrentStep == CalibrationWizardStep.Prepare;
+    public bool IsStepCapture => CurrentStep == CalibrationWizardStep.Capture;
+    public bool IsStepAlignOrCapture => CurrentStep is CalibrationWizardStep.Prepare or CalibrationWizardStep.Capture;
+    public bool IsStepResults => CurrentStep == CalibrationWizardStep.Results;
+    public bool IsStepApplied => CurrentStep == CalibrationWizardStep.Applied;
 
     public bool IsServerRunning
     {
@@ -131,36 +127,14 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         private set
         {
             if (SetProperty(ref _isServerRunning, value))
-            {
-                RaiseCommands();
-            }
+                RaiseCommandStates();
         }
     }
 
-    public bool UseHttpsQr
+    public bool IsPhoneConnected
     {
-        get => _useHttpsQr;
-        set
-        {
-            if (SetProperty(ref _useHttpsQr, value))
-            {
-                RefreshQrCode();
-            }
-        }
-    }
-
-    public bool ShowCaProfileQr
-    {
-        get => _showCaProfileQr;
-        set
-        {
-            if (SetProperty(ref _showCaProfileQr, value))
-            {
-                OnPropertyChanged(nameof(ActiveQrUrl));
-                OnPropertyChanged(nameof(ActiveQrModeLabel));
-                RefreshQrCode();
-            }
-        }
+        get => _isPhoneConnected;
+        private set => SetProperty(ref _isPhoneConnected, value);
     }
 
     public string HttpUrl
@@ -169,54 +143,18 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         private set => SetProperty(ref _httpUrl, value);
     }
 
-    public string HttpsUrl
+    public string ActiveQrUrl => HttpUrl;
+
+    public string PhoneConnectionText
     {
-        get => _httpsUrl;
-        private set
-        {
-            if (SetProperty(ref _httpsUrl, value))
-            {
-                OnPropertyChanged(nameof(ActiveQrUrl));
-            }
-        }
+        get => _phoneConnectionText;
+        private set => SetProperty(ref _phoneConnectionText, value);
     }
 
-    public BitmapImage? QrCodeBitmap
+    public BitmapSource? QrCodeBitmap
     {
         get => _qrCodeBitmap;
         private set => SetProperty(ref _qrCodeBitmap, value);
-    }
-
-    public string ActiveQrUrl => ShowCaProfileQr
-        ? (IsServerRunning ? $"{HttpUrl}/ca.mobileconfig" : HttpUrl)
-        : (UseHttpsQr ? HttpsUrl : HttpUrl);
-
-    public string ActiveQrModeLabel => ShowCaProfileQr
-        ? "iPhone 1-Time CA Profile QR (HTTP)"
-        : "Guided Camera HUD QR (HTTPS)";
-
-    public bool IsWindowsCaTrusted
-    {
-        get => _isWindowsCaTrusted;
-        private set
-        {
-            if (SetProperty(ref _isWindowsCaTrusted, value))
-            {
-                RaiseCommands();
-            }
-        }
-    }
-
-    public string CaTrustStatusText
-    {
-        get => _caTrustStatusText;
-        private set => SetProperty(ref _caTrustStatusText, value);
-    }
-
-    public bool AutoRemoveCaOnExit
-    {
-        get => _autoRemoveCaOnExit;
-        set => SetProperty(ref _autoRemoveCaOnExit, value);
     }
 
     public bool IsUsbUnlocked
@@ -231,94 +169,14 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         private set => SetProperty(ref _usbStatusText, value);
     }
 
-    public string PhoneConnectionText
+    public SweepPreset SelectedSweepPreset
     {
-        get => _phoneConnectionText;
-        private set => SetProperty(ref _phoneConnectionText, value);
-    }
-
-    public string PhoneActiveLens
-    {
-        get => _phoneActiveLens;
-        private set => SetProperty(ref _phoneActiveLens, value);
-    }
-
-    public bool IsPhoneConnected
-    {
-        get => _isPhoneConnected;
-        private set => SetProperty(ref _isPhoneConnected, value);
-    }
-
-    public bool IsPhoneAligned
-    {
-        get => _isPhoneAligned;
-        private set => SetProperty(ref _isPhoneAligned, value);
-    }
-
-    public bool AlignFrameOk
-    {
-        get => _alignFrameOk;
-        private set => SetProperty(ref _alignFrameOk, value);
-    }
-
-    public bool AlignDistanceOk
-    {
-        get => _alignDistanceOk;
-        private set => SetProperty(ref _alignDistanceOk, value);
-    }
-
-    public bool AlignLevelOk
-    {
-        get => _alignLevelOk;
-        private set => SetProperty(ref _alignLevelOk, value);
-    }
-
-    public bool AlignFocusOk
-    {
-        get => _alignFocusOk;
-        private set => SetProperty(ref _alignFocusOk, value);
-    }
-
-    public bool AlignSteadyOk
-    {
-        get => _alignSteadyOk;
-        private set => SetProperty(ref _alignSteadyOk, value);
-    }
-
-    public string AlignGuidanceText
-    {
-        get => _alignGuidanceText;
-        private set => SetProperty(ref _alignGuidanceText, value);
-    }
-
-    public BitmapImage? LivePhonePreviewBitmap
-    {
-        get => _livePhonePreviewBitmap;
-        private set => SetProperty(ref _livePhonePreviewBitmap, value);
-    }
-
-    public bool IsPhoneRecording
-    {
-        get => _isPhoneRecording;
-        private set => SetProperty(ref _isPhoneRecording, value);
-    }
-
-    public int RecordedVideosCount
-    {
-        get => _recordedVideosCount;
-        private set => SetProperty(ref _recordedVideosCount, value);
-    }
-
-    public MonitorHardwareSettings OriginalHardware
-    {
-        get => _originalHardware;
-        private set => SetProperty(ref _originalHardware, value);
-    }
-
-    public MonitorHardwareSettings DraftHardware
-    {
-        get => _draftHardware;
-        private set => SetProperty(ref _draftHardware, value);
+        get => _selectedSweepPreset;
+        set
+        {
+            if (SetProperty(ref _selectedSweepPreset, value))
+                RebuildCandidates();
+        }
     }
 
     public bool IncludeHardwareInSweep
@@ -327,56 +185,55 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         set
         {
             if (SetProperty(ref _includeHardwareInSweep, value))
-            {
-                RebuildSweepCandidates();
-            }
+                RebuildCandidates();
         }
     }
 
-    public SweepPreset SelectedSweepPreset
+    public bool AutoAdvanceAfterCapture
     {
-        get => _selectedSweepPreset;
-        set
-        {
-            if (SetProperty(ref _selectedSweepPreset, value))
-            {
-                RebuildSweepCandidates();
-            }
-        }
+        get => _autoAdvanceAfterCapture;
+        set => SetProperty(ref _autoAdvanceAfterCapture, value);
     }
 
-    public int ActiveCandidateIndex
+    public bool IsSessionActive
     {
-        get => _activeCandidateIndex;
-        set
-        {
-            int clamped = SweepCandidates.Count == 0 ? 0 : Math.Clamp(value, 0, SweepCandidates.Count - 1);
-            if (SetProperty(ref _activeCandidateIndex, clamped))
-            {
-                OnPropertyChanged(nameof(ActiveCandidate));
-                OnPropertyChanged(nameof(ActiveDisplaySettings));
-                SyncServerAndTargetWindow();
-                RaiseCommands();
-            }
-        }
-    }
-
-    public CalibrationCandidateConfig? ActiveCandidate =>
-        SweepCandidates.Count > 0 && ActiveCandidateIndex >= 0 && ActiveCandidateIndex < SweepCandidates.Count
-            ? SweepCandidates[ActiveCandidateIndex]
-            : null;
-
-    public DisplayFontSettings ActiveDisplaySettings =>
-        ActiveCandidate?.DisplaySettings ?? DisplayFontSettings.WindowsDefault();
-
-    public bool IsSweepRunning
-    {
-        get => _isSweepRunning;
+        get => _isSessionActive;
         private set
         {
-            if (SetProperty(ref _isSweepRunning, value))
+            if (SetProperty(ref _isSessionActive, value))
+                RaiseCommandStates();
+        }
+    }
+
+    public MonitorHardwareSettings OriginalHardware
+    {
+        get => _originalHardware;
+        private set
+        {
+            if (SetProperty(ref _originalHardware, value))
+                RaiseCommandStates();
+        }
+    }
+
+    public MonitorHardwareSettings DraftHardware
+    {
+        get => _draftHardware;
+        private set
+        {
+            if (SetProperty(ref _draftHardware, value))
+                RaiseCommandStates();
+        }
+    }
+
+    public CalibrationCandidateConfig? ActiveCandidate
+    {
+        get => _activeCandidate;
+        private set
+        {
+            if (SetProperty(ref _activeCandidate, value))
             {
-                RaiseCommands();
+                OnPropertyChanged(nameof(ActiveDisplaySettings));
+                SyncServerMetadata();
             }
         }
     }
@@ -387,28 +244,70 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         private set => SetProperty(ref _sweepStatusText, value);
     }
 
-    public double SweepProgressPercent
-    {
-        get => _sweepProgressPercent;
-        private set => SetProperty(ref _sweepProgressPercent, value);
-    }
-
     public string SweepStepSummary
     {
         get => _sweepStepSummary;
         private set => SetProperty(ref _sweepStepSummary, value);
     }
 
-    public OptimizationLeaderboardEntry? BestEntry
+    public double SweepProgressPercent
     {
-        get => _bestEntry;
-        private set
-        {
-            if (SetProperty(ref _bestEntry, value))
-            {
-                RaiseCommands();
-            }
-        }
+        get => _sweepProgressPercent;
+        private set => SetProperty(ref _sweepProgressPercent, value);
+    }
+
+    public CapturedSampleResult? LastCapturedSample
+    {
+        get => _lastCapturedSample;
+        private set => SetProperty(ref _lastCapturedSample, value);
+    }
+
+    public BitmapSource? LastCaptureThumbnail
+    {
+        get => _lastCaptureThumbnail;
+        private set => SetProperty(ref _lastCaptureThumbnail, value);
+    }
+
+    public bool QualityFramedOk
+    {
+        get => _qualityFramedOk;
+        private set => SetProperty(ref _qualityFramedOk, value);
+    }
+
+    public bool QualityFocusOk
+    {
+        get => _qualityFocusOk;
+        private set => SetProperty(ref _qualityFocusOk, value);
+    }
+
+    public bool QualityShutterOk
+    {
+        get => _qualityShutterOk;
+        private set => SetProperty(ref _qualityShutterOk, value);
+    }
+
+    public bool QualityExposureOk
+    {
+        get => _qualityExposureOk;
+        private set => SetProperty(ref _qualityExposureOk, value);
+    }
+
+    public bool LastCaptureAllGood
+    {
+        get => _lastCaptureAllGood;
+        private set => SetProperty(ref _lastCaptureAllGood, value);
+    }
+
+    public string CaptureGuidanceText
+    {
+        get => _captureGuidanceText;
+        private set => SetProperty(ref _captureGuidanceText, value);
+    }
+
+    public CapturedSampleResult? BaselineSample
+    {
+        get => _baselineSample;
+        private set => SetProperty(ref _baselineSample, value);
     }
 
     public OptimizationLeaderboardEntry? SelectedComparisonEntry
@@ -417,10 +316,14 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         set => SetProperty(ref _selectedComparisonEntry, value);
     }
 
-    public CapturedSampleResult? BaselineSample
+    public OptimizationLeaderboardEntry? WinningEntry
     {
-        get => _baselineSample;
-        private set => SetProperty(ref _baselineSample, value);
+        get => _winningEntry;
+        private set
+        {
+            if (SetProperty(ref _winningEntry, value))
+                RaiseCommandStates();
+        }
     }
 
     public string RecommendationSummary
@@ -435,19 +338,16 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         private set => SetProperty(ref _appliedSummaryText, value);
     }
 
-    // Commands
     public RelayCommand StartServerCommand { get; }
     public RelayCommand StopServerCommand { get; }
-    public RelayCommand InstallLocalCaCommand { get; }
-    public RelayCommand RemoveLocalCaCommand { get; }
     public RelayCommand RefreshUsbStatusCommand { get; }
     public RelayCommand ReadHardwareCommand { get; }
     public RelayCommand ApplyHardwareCommand { get; }
     public RelayCommand RestoreOriginalHardwareCommand { get; }
     public RelayCommand OpenTargetWindowCommand { get; }
-    public RelayCommand RunAutoSweepCommand { get; }
-    public RelayCommand StartGuidedSweepCommand { get; }
-    public RelayCommand CancelSweepCommand { get; }
+    public RelayCommand StartGuidedSessionCommand { get; }
+    public RelayCommand CancelSessionCommand { get; }
+    public RelayCommand FinishSessionToResultsCommand { get; }
     public RelayCommand StepNextCandidateCommand { get; }
     public RelayCommand StepPrevCandidateCommand { get; }
     public RelayCommand ImportFromUsbIphoneCommand { get; }
@@ -460,219 +360,170 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
     public RelayCommand OpenInspectFromWizardCommand { get; }
 
     public CameraOptimizerViewModel(
-        MainViewModel parent,
+        MainViewModel mainVm,
         IFontRegistryService registryService,
         IDdcCiMonitorService ddcService,
-        IUsbIphoneImporter? usbImporter = null,
-        LocalCertificateAuthorityService? caService = null)
+        IUsbIphoneImporter usbImporter)
     {
-        _parent = parent;
+        _mainVm = mainVm;
         _registryService = registryService;
         _ddcService = ddcService;
-        _usbImporter = usbImporter ?? new UsbIphoneImporter();
-        _caService = caService ?? new LocalCertificateAuthorityService();
-        _analyzer = new OpticalReadabilityAnalyzer();
-        _optimizer = new CalibrationOptimizerEngine();
-        _server = new PhoneCameraServer(caService: _caService);
+        _usbImporter = usbImporter;
 
-        _server.PhotoCaptured += Server_PhotoCaptured;
-        _server.HeartbeatReceived += Server_HeartbeatReceived;
-        _server.TelemetryReceived += Server_TelemetryReceived;
-        _server.RemoteSweepRequested += Server_RemoteSweepRequested;
-        _server.VideoRecorded += Server_VideoRecorded;
+        _server = new PhoneCameraServer();
+        _server.OnPhotoCapturedAsync = HandleServerPhotoCapturedAsync;
+        _server.VideoCaptured += OnVideoCaptured;
+        _server.RemoteStepRequested += OnRemoteStepRequested;
+        _server.RemoteFinishRequested += OnRemoteFinishRequested;
+        _server.PhoneConnectionChanged += OnPhoneConnectionChanged;
 
         StartServerCommand = new RelayCommand(() => _ = StartServerAsync(), () => !IsServerRunning);
         StopServerCommand = new RelayCommand(() => _ = StopServerAsync(), () => IsServerRunning);
-        InstallLocalCaCommand = new RelayCommand(() => _ = InstallLocalCaAsync());
-        RemoveLocalCaCommand = new RelayCommand(() => _ = RemoveLocalCaAsync());
         RefreshUsbStatusCommand = new RelayCommand(() => _ = RefreshUsbStatusAsync());
         ReadHardwareCommand = new RelayCommand(() => _ = ReadHardwareAsync());
         ApplyHardwareCommand = new RelayCommand(() => _ = ApplyHardwareAsync(), () => DraftHardware.IsSupported);
         RestoreOriginalHardwareCommand = new RelayCommand(() => _ = RestoreOriginalHardwareAsync(), () => OriginalHardware.IsSupported);
         OpenTargetWindowCommand = new RelayCommand(OpenOrUpdateTargetWindow);
-        RunAutoSweepCommand = new RelayCommand(() => _ = RunAutoSweepAsync(), () => !IsSweepRunning && SweepCandidates.Count > 0);
-        StartGuidedSweepCommand = new RelayCommand(() =>
-        {
-            CurrentStep = WizardStep.Capture;
-            _ = RunAutoSweepAsync();
-        }, () => !IsSweepRunning && SweepCandidates.Count > 0);
-        CancelSweepCommand = new RelayCommand(CancelSweep, () => IsSweepRunning);
-        StepNextCandidateCommand = new RelayCommand(() => _ = StepCandidateAsync(1), () => !IsSweepRunning && ActiveCandidateIndex < SweepCandidates.Count - 1);
-        StepPrevCandidateCommand = new RelayCommand(() => _ = StepCandidateAsync(-1), () => !IsSweepRunning && ActiveCandidateIndex > 0);
+        StartGuidedSessionCommand = new RelayCommand(() => _ = StartGuidedSessionAsync(), () => SweepCandidates.Count > 0);
+        CancelSessionCommand = new RelayCommand(() => _ = CancelSessionAsync(), () => IsSessionActive);
+        FinishSessionToResultsCommand = new RelayCommand(() => _ = FinishSessionToResultsAsync(), () => CapturedSamples.Count > 0 || IsSessionActive);
+        StepNextCandidateCommand = new RelayCommand(() => _ = StepCandidateAsync(+1), () => SweepCandidates.Count > 1);
+        StepPrevCandidateCommand = new RelayCommand(() => _ = StepCandidateAsync(-1), () => SweepCandidates.Count > 1);
         ImportFromUsbIphoneCommand = new RelayCommand(() => _ = ImportFromUsbIphoneAsync());
         ClearSamplesCommand = new RelayCommand(ClearSamples, () => CapturedSamples.Count > 0);
-        ApplyOptimalConfigCommand = new RelayCommand(() => _ = ApplyOptimalConfigAsync(), () => BestEntry is not null);
-        LoadOptimalIntoTunerCommand = new RelayCommand(LoadOptimalIntoTuner, () => BestEntry is not null);
-        GoToStepCommand = new RelayCommand(p =>
-        {
-            if (p is WizardStep ws) CurrentStep = ws;
-            else if (p is string s && Enum.TryParse<WizardStep>(s, out WizardStep parsed)) CurrentStep = parsed;
-        });
-        RunAnotherLensPassCommand = new RelayCommand(() => CurrentStep = WizardStep.Align);
-        RestoreOriginalFromWizardCommand = new RelayCommand(() => _ = RestoreAllOriginalAsync());
-        OpenInspectFromWizardCommand = new RelayCommand(() => _parent.OpenInspectWindow());
+        ApplyOptimalConfigCommand = new RelayCommand(() => _ = ApplyOptimalConfigAsync(), () => WinningEntry is not null);
+        LoadOptimalIntoTunerCommand = new RelayCommand(LoadOptimalIntoTuner, () => WinningEntry is not null);
+        GoToStepCommand = new RelayCommand(p => GoToStep(p as string));
+        RunAnotherLensPassCommand = new RelayCommand(() => CurrentStep = CalibrationWizardStep.Capture);
+        RestoreOriginalFromWizardCommand = new RelayCommand(() => _ = RestoreOriginalFromWizardAsync());
+        OpenInspectFromWizardCommand = new RelayCommand(() => _mainVm.OpenInspectWindow());
 
-        RefreshCaTrustStatus();
-        RebuildSweepCandidates();
-    }
-
-    public void RefreshCaTrustStatus()
-    {
-        bool trusted = _caService.IsCaTrustedInWindowsStore();
-        IsWindowsCaTrusted = trusted;
-        CaTrustStatusText = trusted
-            ? "Windows Local CA Trusted (CNG Non-Exportable · Restricted to LAN/USB Subnets Only)"
-            : "Local CA Not Yet in Windows Root Store — click 'Install Local CA (Windows)' to trust local HTTPS";
-    }
-
-    public async Task InstallLocalCaAsync()
-    {
-        bool ok = _caService.InstallCaIntoWindowsStore(out string msg);
-        RefreshCaTrustStatus();
-        SweepStatusText = msg;
-
-        if (ok && IsServerRunning)
-        {
-            await StopServerAsync();
-            await StartServerAsync();
-        }
-    }
-
-    public async Task RemoveLocalCaAsync()
-    {
-        if (IsServerRunning)
-        {
-            await StopServerAsync();
-        }
-
-        _caService.UninstallCaAndDestroyKeys(out string msg);
-        RefreshCaTrustStatus();
-        SweepStatusText = msg;
-    }
-
-    public async Task RefreshUsbStatusAsync()
-    {
-        UsbIphoneStatus status = await _usbImporter.ProbeStatusAsync();
-        IsUsbUnlocked = status.IsUnlocked;
-        UsbStatusText = status.StatusMessage;
+        RebuildCandidates();
     }
 
     public async Task OnMonitorChangedAsync()
     {
         OnPropertyChanged(nameof(SelectedMonitor));
-        await ReadHardwareAsync();
-        RebuildSweepCandidates();
+        await ReadHardwareAsync().ConfigureAwait(true);
+        RebuildCandidates();
     }
 
-    public async Task StartServerAsync()
+    public async Task StartServerAsync(int httpPort = 8088)
     {
-        if (IsServerRunning) return;
         try
         {
-            await _server.StartAsync();
+            string url = await _server.StartAsync(httpPort).ConfigureAwait(true);
+            HttpUrl = url;
+            QrCodeBitmap = PhoneCameraServer.GenerateQrCode(url);
             IsServerRunning = true;
-            HttpUrl = _server.PreferredHttpUrl;
-            HttpsUrl = _server.PreferredHttpsUrl;
-            RefreshQrCode();
-            SyncServerAndTargetWindow();
-            RefreshCaTrustStatus();
-            SweepStatusText = $"Ready — scan QR code on your iPhone ({ActiveQrUrl}).";
+            PhoneConnectionText = IsPhoneConnected
+                ? $"iPhone connected over HTTP ({HttpUrl})"
+                : $"Server live at {HttpUrl} — scan QR with iPhone Camera (zero cert errors).";
+            OnPropertyChanged(nameof(ActiveQrUrl));
+            SyncServerMetadata();
         }
         catch (Exception ex)
         {
-            SweepStatusText = $"Could not start iPhone server: {ex.Message}";
+            IsServerRunning = false;
+            PhoneConnectionText = $"Could not start HTTP server: {ex.Message}";
         }
     }
 
     public async Task StopServerAsync()
     {
-        await _server.DisposeAsync();
+        await _server.StopAsync().ConfigureAwait(true);
         IsServerRunning = false;
         IsPhoneConnected = false;
-        HttpUrl = "Stopped";
-        HttpsUrl = "Stopped";
+        HttpUrl = string.Empty;
         QrCodeBitmap = null;
-        PhoneConnectionText = "Server stopped";
+        PhoneConnectionText = "HTTP companion server stopped.";
+        OnPropertyChanged(nameof(ActiveQrUrl));
+    }
+
+    public async Task RefreshUsbStatusAsync()
+    {
+        try
+        {
+            var status = await _usbImporter.ProbeStatusAsync().ConfigureAwait(true);
+            IsUsbUnlocked = status.IsUnlocked;
+            UsbStatusText = status.StatusMessage;
+        }
+        catch (Exception ex)
+        {
+            IsUsbUnlocked = false;
+            UsbStatusText = $"USB check failed: {ex.Message}";
+        }
     }
 
     public async Task ReadHardwareAsync()
     {
-        MonitorInfoModel? mon = _parent.SelectedMonitor;
-        if (mon is null) return;
+        MonitorInfoModel? monitor = SelectedMonitor;
+        if (monitor is null)
+        {
+            OriginalHardware = new MonitorHardwareSettings();
+            DraftHardware = new MonitorHardwareSettings();
+            return;
+        }
 
         try
         {
-            MonitorHardwareSettings hw = await _ddcService.ReadHardwareSettingsAsync(mon.DisplayKey);
+            MonitorHardwareSettings hw = await _ddcService.ReadHardwareSettingsAsync(monitor.DisplayKey).ConfigureAwait(true);
             OriginalHardware = hw.Clone();
             DraftHardware = hw.Clone();
-            RaiseCommands();
         }
-        catch (Exception ex)
+        catch
         {
-            SweepStatusText = $"DDC/CI probe warning: {ex.Message}";
+            OriginalHardware = new MonitorHardwareSettings();
+            DraftHardware = new MonitorHardwareSettings();
         }
+
+        RebuildCandidates();
     }
 
     public async Task ApplyHardwareAsync()
     {
-        MonitorInfoModel? mon = _parent.SelectedMonitor;
-        if (mon is null || !DraftHardware.IsSupported) return;
+        MonitorInfoModel? monitor = SelectedMonitor;
+        if (monitor is null || !DraftHardware.IsSupported)
+            return;
 
-        bool ok = await _ddcService.ApplyHardwareSettingsAsync(mon.DisplayKey, DraftHardware);
+        bool ok = await _ddcService.ApplyHardwareSettingsAsync(monitor.DisplayKey, DraftHardware).ConfigureAwait(true);
         SweepStatusText = ok
-            ? $"Applied DDC/CI hardware settings to {mon.DisplayKey}: {DraftHardware.Summary}"
-            : $"Monitor {mon.DisplayKey} rejected DDC/CI write.";
+            ? $"Applied OSD hardware ({DraftHardware.Summary})."
+            : "Monitor rejected DDC/CI write (check monitor DDC/CI setting).";
     }
 
     public async Task RestoreOriginalHardwareAsync()
     {
-        MonitorInfoModel? mon = _parent.SelectedMonitor;
-        if (mon is null || !OriginalHardware.IsSupported) return;
+        MonitorInfoModel? monitor = SelectedMonitor;
+        if (monitor is null || !OriginalHardware.IsSupported)
+            return;
 
         DraftHardware.CopyFrom(OriginalHardware);
-        await _ddcService.ApplyHardwareSettingsAsync(mon.DisplayKey, OriginalHardware);
-        SweepStatusText = $"Restored original monitor hardware: {OriginalHardware.Summary}";
+        await _ddcService.ApplyHardwareSettingsAsync(monitor.DisplayKey, OriginalHardware).ConfigureAwait(true);
+        SweepStatusText = "Restored original monitor OSD hardware settings.";
     }
 
-    public async Task RestoreAllOriginalAsync()
+    public void GoToStep(string? stepName)
     {
-        if (_parent.OriginalBackup is not null)
+        if (string.IsNullOrWhiteSpace(stepName))
+            return;
+
+        CurrentStep = stepName.Trim().ToLowerInvariant() switch
         {
-            _parent.RestoreBackup(_parent.OriginalBackup, allowAutoInspect: false);
-        }
-        await RestoreOriginalHardwareAsync();
-        AppliedSummaryText = "Restored original Windows DirectWrite/GDI & Monitor OSD settings.";
-    }
-
-    public void RebuildSweepCandidates()
-    {
-        MonitorInfoModel? mon = _parent.SelectedMonitor;
-        DisplayFontSettings os = mon?.DraftSettings ?? DisplayFontSettings.WindowsDefault();
-        IReadOnlyList<CalibrationCandidateConfig> items = _optimizer.BuildSweepConfigs(
-            SelectedSweepPreset,
-            os,
-            _parent.GlobalDraftSettings,
-            DraftHardware,
-            IncludeHardwareInSweep);
-
-        SweepCandidates.Clear();
-        foreach (CalibrationCandidateConfig item in items)
-        {
-            SweepCandidates.Add(item);
-        }
-
-        ActiveCandidateIndex = 0;
-        OnPropertyChanged(nameof(ActiveCandidate));
-        OnPropertyChanged(nameof(ActiveDisplaySettings));
-        SyncServerAndTargetWindow();
-        RaiseCommands();
+            "connect" => CalibrationWizardStep.Connect,
+            "prepare" or "align" => CalibrationWizardStep.Prepare,
+            "capture" => CalibrationWizardStep.Capture,
+            "results" => CalibrationWizardStep.Results,
+            "applied" => CalibrationWizardStep.Applied,
+            _ => CurrentStep
+        };
     }
 
     public void OpenOrUpdateTargetWindow()
     {
         if (_targetWindow is null || !_targetWindow.IsLoaded)
         {
-            _targetWindow = new OpticalTargetWindow(_parent.PreviewRenderer);
+            _targetWindow = new OpticalTargetWindow(PreviewRenderer);
             _targetWindow.Closed += (_, _) => _targetWindow = null;
             _targetWindow.Show();
         }
@@ -682,449 +533,466 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
         }
 
         if (ActiveCandidate is not null)
-        {
-            _targetWindow.UpdateTargetConfig(ActiveCandidate, _parent.SelectedMonitor);
-        }
+            _targetWindow.UpdateTargetConfig(ActiveCandidate, SelectedMonitor);
+    }
+
+    public async Task StartGuidedSessionAsync()
+    {
+        RebuildCandidates();
+        if (SweepCandidates.Count == 0)
+            return;
+
+        MonitorInfoModel? monitor = SelectedMonitor;
+        _preSessionOsSettings = (monitor?.AppliedSettings ?? new DisplayFontSettings()).Clone();
+        _preSessionGlobalSettings = _mainVm.GlobalAppliedSettings.Clone();
+        _preSessionHardwareSettings = OriginalHardware.IsSupported ? OriginalHardware.Clone() : null;
+
+        IsSessionActive = true;
+        _activeCandidateIndex = 0;
+        CurrentStep = CalibrationWizardStep.Capture;
+        await ActivateCandidateAsync(0).ConfigureAwait(true);
+    }
+
+    public async Task CancelSessionAsync()
+    {
+        IsSessionActive = false;
+        await RestorePreSessionStateAsync().ConfigureAwait(true);
+        SweepStatusText = "Calibration session cancelled — restored pre-session Windows & monitor settings.";
+        CurrentStep = CalibrationWizardStep.Prepare;
+    }
+
+    public async Task FinishSessionToResultsAsync()
+    {
+        IsSessionActive = false;
+        await RestorePreSessionStateAsync().ConfigureAwait(true);
+        RecomputeLeaderboard();
+        SweepStatusText = $"Calibration complete — scored {CapturedSamples.Count} capture(s).";
+        CurrentStep = CalibrationWizardStep.Results;
     }
 
     public async Task StepCandidateAsync(int delta)
     {
-        if (SweepCandidates.Count == 0) return;
-        ActiveCandidateIndex = Math.Clamp(ActiveCandidateIndex + delta, 0, SweepCandidates.Count - 1);
-        CalibrationCandidateConfig? cand = ActiveCandidate;
-        if (cand is null) return;
+        if (SweepCandidates.Count == 0)
+            return;
 
-        if (_parent.SelectedMonitor is not null)
-        {
-            _registryService.ApplyDisplaySettings(_parent.SelectedMonitor.DisplayKey, cand.DisplaySettings);
-            _registryService.ApplyGlobalSmoothing(cand.GlobalSettings);
-        }
-        if (cand.HardwareSettings is { IsSupported: true } hw && _parent.SelectedMonitor is not null)
-        {
-            DraftHardware.CopyFrom(hw);
-            await _ddcService.ApplyHardwareSettingsAsync(_parent.SelectedMonitor.DisplayKey, hw);
-        }
+        int next = (_activeCandidateIndex + delta) % SweepCandidates.Count;
+        if (next < 0)
+            next += SweepCandidates.Count;
 
-        SweepStatusText = $"Showing [{ActiveCandidateIndex + 1}/{SweepCandidates.Count}]: {cand.Name}. Tap Photo or Record on your iPhone.";
+        await ActivateCandidateAsync(next).ConfigureAwait(true);
     }
 
-    public async Task RunAutoSweepAsync()
+    public async Task ImportFromUsbIphoneAsync()
     {
-        if (IsSweepRunning || SweepCandidates.Count == 0 || _parent.SelectedMonitor is null) return;
-        if (!IsServerRunning)
+        await RefreshUsbStatusAsync().ConfigureAwait(true);
+        IReadOnlyList<string> importedFiles = await _usbImporter.ImportRecentPhotosAsync(8, _server.CaptureDirectory).ConfigureAwait(true);
+
+        if (importedFiles.Count == 0)
         {
-            await StartServerAsync();
+            if (IsUsbUnlocked)
+                UsbStatusText = "No photos found on iPhone DCIM — take a photo first and tap Refresh/Pull again.";
+            return;
         }
 
-        CurrentStep = WizardStep.Capture;
-        MonitorInfoModel monitor = _parent.SelectedMonitor;
-        DisplayFontSettings savedOs = monitor.AppliedSettings.Clone();
-        GlobalFontSmoothingSettings savedGlobal = _parent.GlobalAppliedSettings.Clone();
-        MonitorHardwareSettings savedHw = OriginalHardware.Clone();
+        UsbStatusText = $"Imported {importedFiles.Count} photo(s) from USB iPhone.";
+        await ImportLocalFilesAsync(importedFiles).ConfigureAwait(true);
+    }
 
-        _sweepCts = new CancellationTokenSource();
-        CancellationToken ct = _sweepCts.Token;
-        IsSweepRunning = true;
-        SweepProgressPercent = 0;
-
-        try
+    public async Task ImportLocalFilesAsync(IEnumerable<string> filePaths)
+    {
+        int added = 0;
+        foreach (string path in filePaths)
         {
-            int capturedDuringSweep = 0;
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                continue;
 
-            for (int i = 0; i < SweepCandidates.Count; i++)
+            await AnalyzeAndRecordCaptureAsync(path, "Imported Photo", null, advanceAfterCapture: false).ConfigureAwait(true);
+            added++;
+        }
+
+        if (added > 0 && !IsSessionActive && CurrentStep == CalibrationWizardStep.Connect)
+            CurrentStep = CalibrationWizardStep.Results;
+    }
+
+    private async Task<PhoneUploadFeedback> HandleServerPhotoCapturedAsync(
+        string imagePath,
+        string sourceLabel,
+        string? lensHint)
+    {
+        return await AnalyzeAndRecordCaptureAsync(imagePath, sourceLabel, lensHint, advanceAfterCapture: AutoAdvanceAfterCapture)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<PhoneUploadFeedback> AnalyzeAndRecordCaptureAsync(
+        string imagePath,
+        string sourceLabel,
+        string? lensHint,
+        bool advanceAfterCapture)
+    {
+        CalibrationCandidateConfig candidate = ActiveCandidate
+            ?? SweepCandidates.FirstOrDefault()
+            ?? CreateFallbackCandidate();
+
+        (OpticalMetrics metrics, CaptureMetadata metadata, BitmapSource thumbnail) = await Task
+            .Run(() => _analyzer.AnalyzeFile(imagePath, sourceLabel, lensHint))
+            .ConfigureAwait(false);
+
+        bool framedOk = metrics.TargetBeaconsLocked;
+        bool focusOk = metrics.FocusConfidence >= 0.45;
+        bool shutterOk = !metadata.BandingRiskWarning;
+        bool exposureOk = metrics.ClippedPixelFraction <= 0.12;
+        bool allGood = framedOk && focusOk && shutterOk && exposureOk;
+
+        string guidance = BuildQualityGuidance(metrics, metadata, framedOk, focusOk, shutterOk, exposureOk, allGood);
+
+        var sample = new CapturedSampleResult
+        {
+            CandidateConfig = candidate,
+            ImagePath = imagePath,
+            Metadata = metadata,
+            Metrics = metrics,
+            ThumbnailBitmap = thumbnail,
+            CapturedLocalTime = DateTime.Now
+        };
+
+        bool shouldAdvance = false;
+        bool shouldFinish = false;
+
+        await InvokeOnUiAsync(async () =>
+        {
+            LastCapturedSample = sample;
+            LastCaptureThumbnail = thumbnail;
+            QualityFramedOk = framedOk;
+            QualityFocusOk = focusOk;
+            QualityShutterOk = shutterOk;
+            QualityExposureOk = exposureOk;
+            LastCaptureAllGood = allGood;
+            CaptureGuidanceText = guidance;
+
+            CapturedSamples.Add(sample);
+            RecomputeLeaderboard();
+            RaiseCommandStates();
+
+            SweepStepSummary = $"Captured {CapturedSamples.Count} sample(s) · Candidate {_activeCandidateIndex + 1}/{Math.Max(1, SweepCandidates.Count)}";
+            SweepProgressPercent = SweepCandidates.Count > 0
+                ? Math.Min(100.0, 100.0 * (_activeCandidateIndex + (allGood ? 1.0 : 0.4)) / SweepCandidates.Count)
+                : 100.0;
+            SweepStatusText = $"{candidate.Name}: {metrics.OverallScore:0.0}/100 — {guidance}";
+
+            if (IsSessionActive && advanceAfterCapture && allGood && SweepCandidates.Count > 0)
             {
-                ct.ThrowIfCancellationRequested();
-                ActiveCandidateIndex = i;
-                CalibrationCandidateConfig cand = SweepCandidates[i];
-                SweepStepSummary = $"Config {i + 1} of {SweepCandidates.Count}";
-                SweepProgressPercent = (i * 100.0) / SweepCandidates.Count;
+                if (_activeCandidateIndex + 1 < SweepCandidates.Count)
+                    shouldAdvance = true;
+                else
+                    shouldFinish = true;
+            }
 
-                if (IsPhoneConnected && !IsPhoneAligned)
-                {
-                    SweepStatusText = $"[{i + 1}/{SweepCandidates.Count}] Hold iPhone steady on the 4 markers until green...";
-                    for (int waitMs = 0; waitMs < 4000 && !IsPhoneAligned; waitMs += 200)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        await Task.Delay(200, ct);
-                    }
-                }
+            if (shouldAdvance)
+                await ActivateCandidateAsync(_activeCandidateIndex + 1).ConfigureAwait(true);
+            else if (shouldFinish)
+                await FinishSessionToResultsAsync().ConfigureAwait(true);
+            else
+                SyncServerMetadata();
+        }).ConfigureAwait(false);
 
-                SweepStatusText = $"[{i + 1}/{SweepCandidates.Count}] Testing {cand.Name}...";
-                _server.UpdateActiveTarget(
-                    cand.Id,
-                    cand.Name,
-                    $"Capturing {i + 1}/{SweepCandidates.Count}",
-                    activeStep: 3,
-                    progressText: $"{i + 1} of {SweepCandidates.Count}");
+        string activeName = ActiveCandidate?.Name ?? candidate.Name;
+        string responseMessage = shouldFinish
+            ? $"All {SweepCandidates.Count} candidates captured! Check Results on your PC."
+            : shouldAdvance
+                ? $"Scored {metrics.OverallScore:0.0}/100 ({guidance}) — PC advanced to: {activeName}"
+                : $"Scored {metrics.OverallScore:0.0}/100 — {guidance}";
 
+        return new PhoneUploadFeedback(
+            Accepted: true,
+            Message: responseMessage,
+            OverallScore: metrics.OverallScore,
+            FringingScore: metrics.ChromaticFringingScore,
+            AcutanceScore: metrics.AcutanceScore,
+            FramedOk: framedOk,
+            FocusOk: focusOk,
+            ShutterOk: shutterOk,
+            ExposureOk: exposureOk,
+            AllGood: allGood,
+            ActiveLabel: activeName,
+            CapturedCount: CapturedSamples.Count,
+            TotalCandidates: SweepCandidates.Count);
+    }
+
+    private void OnVideoCaptured(string videoPath, string lensHint)
+    {
+        _ = InvokeOnUiAsync(() =>
+        {
+            SweepStatusText = $"Saved focus sweep video ({Path.GetFileName(videoPath)}, {lensHint}).";
+            return Task.CompletedTask;
+        });
+    }
+
+    private void OnRemoteStepRequested(string direction)
+    {
+        _ = InvokeOnUiAsync(async () =>
+        {
+            switch (direction)
+            {
+                case "prev":
+                    await StepCandidateAsync(-1).ConfigureAwait(true);
+                    break;
+                case "next":
+                    await StepCandidateAsync(+1).ConfigureAwait(true);
+                    break;
+                case "start":
+                    await StartGuidedSessionAsync().ConfigureAwait(true);
+                    break;
+                case "finish":
+                    await FinishSessionToResultsAsync().ConfigureAwait(true);
+                    break;
+            }
+        });
+    }
+
+    private void OnRemoteFinishRequested()
+    {
+        _ = InvokeOnUiAsync(FinishSessionToResultsAsync);
+    }
+
+    private void OnPhoneConnectionChanged(bool connected)
+    {
+        _ = InvokeOnUiAsync(() =>
+        {
+            IsPhoneConnected = connected;
+            PhoneConnectionText = connected
+                ? $"iPhone Safari connected over plain HTTP ({HttpUrl})"
+                : IsServerRunning
+                    ? $"Waiting for iPhone — scan QR or open {HttpUrl}"
+                    : "HTTP companion server stopped.";
+            return Task.CompletedTask;
+        });
+    }
+
+    private async Task ActivateCandidateAsync(int index)
+    {
+        if (SweepCandidates.Count == 0)
+            return;
+
+        _activeCandidateIndex = Math.Clamp(index, 0, SweepCandidates.Count - 1);
+        CalibrationCandidateConfig cand = SweepCandidates[_activeCandidateIndex];
+        ActiveCandidate = cand;
+
+        MonitorInfoModel? monitor = SelectedMonitor;
+        if (monitor is not null)
+        {
+            try
+            {
                 _registryService.ApplyDisplaySettings(monitor.DisplayKey, cand.DisplaySettings);
                 _registryService.ApplyGlobalSmoothing(cand.GlobalSettings);
 
                 if (IncludeHardwareInSweep && cand.HardwareSettings is { IsSupported: true } hw)
                 {
                     DraftHardware.CopyFrom(hw);
-                    await _ddcService.ApplyHardwareSettingsAsync(monitor.DisplayKey, hw, ct);
-                }
-
-                _targetWindow?.UpdateTargetConfig(cand, monitor);
-
-                await Task.Delay(1050, ct);
-
-                long triggerId = _server.QueueRemoteCaptureTrigger(cand.Id, cand.Name);
-                _awaitingTriggerId = triggerId;
-                _awaitingCaptureTcs = new TaskCompletionSource<PhoneCaptureReceivedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-                SweepStatusText = $"[{i + 1}/{SweepCandidates.Count}] Capturing from iPhone: {cand.Name}...";
-
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(14));
-                try
-                {
-                    await _awaitingCaptureTcs.Task.WaitAsync(timeoutCts.Token);
-                    capturedDuringSweep++;
-                }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-                {
-                    SweepStatusText = $"[{i + 1}/{SweepCandidates.Count}] Timed out waiting for iPhone frame.";
+                    await _ddcService.ApplyHardwareSettingsAsync(monitor.DisplayKey, hw).ConfigureAwait(true);
                 }
             }
-
-            SweepProgressPercent = 100;
-
-            if (BestEntry is not null && capturedDuringSweep > 0)
+            catch
             {
-                SweepStatusText = $"Sweep complete! Best score: {BestEntry.Config.Name} ({BestEntry.OverallFormatted}/100).";
-                CurrentStep = WizardStep.Results;
-            }
-            else
-            {
-                SweepStatusText = "Sweep finished without captures — make sure the iPhone Camera HUD is open on HTTPS, then try again.";
             }
         }
-        catch (OperationCanceledException)
-        {
-            SweepStatusText = "Sweep cancelled.";
-        }
-        finally
-        {
-            _awaitingCaptureTcs = null;
-            _awaitingTriggerId = null;
-            _server.ClearPendingTriggers();
-            _server.UpdateActiveTarget("idle", "Sweep Complete", "Idle", activeStep: (int)CurrentStep + 1);
 
-            _registryService.ApplyDisplaySettings(monitor.DisplayKey, savedOs);
-            _registryService.ApplyGlobalSmoothing(savedGlobal);
-            if (savedHw.IsSupported)
-            {
-                DraftHardware.CopyFrom(savedHw);
-                await _ddcService.ApplyHardwareSettingsAsync(monitor.DisplayKey, savedHw);
-            }
+        if (_targetWindow is { IsLoaded: true })
+            _targetWindow.UpdateTargetConfig(cand, monitor);
 
-            IsSweepRunning = false;
-            _sweepCts.Dispose();
-            _sweepCts = null;
-        }
+        SweepStepSummary = $"Candidate {_activeCandidateIndex + 1} of {SweepCandidates.Count}";
+        SweepProgressPercent = Math.Round(100.0 * _activeCandidateIndex / Math.Max(1, SweepCandidates.Count), 1);
+        SweepStatusText = $"Active target: {cand.Name} — snap photo on iPhone.";
+        SyncServerMetadata();
     }
 
-    public void CancelSweep()
+    private async Task RestorePreSessionStateAsync()
     {
-        _sweepCts?.Cancel();
-    }
+        MonitorInfoModel? monitor = SelectedMonitor;
+        if (monitor is null)
+            return;
 
-    public async Task ImportFromUsbIphoneAsync()
-    {
         try
         {
-            SweepStatusText = "Scanning USB iPhone photos...";
-            IReadOnlyList<string> paths = await _usbImporter.ImportRecentPhotosAsync(maxCount: 8);
-            if (paths.Count == 0)
+            if (_preSessionOsSettings is not null)
+                _registryService.ApplyDisplaySettings(monitor.DisplayKey, _preSessionOsSettings);
+            if (_preSessionGlobalSettings is not null)
+                _registryService.ApplyGlobalSmoothing(_preSessionGlobalSettings);
+            if (_preSessionHardwareSettings is { IsSupported: true })
             {
-                SweepStatusText = "No photos found on iPhone.";
-                return;
-            }
-            await AnalyzeAndAddFilesAsync(paths, "USB iPhone");
-            if (Leaderboard.Count > 0) CurrentStep = WizardStep.Results;
-        }
-        catch (Exception ex)
-        {
-            SweepStatusText = $"USB iPhone import: {ex.Message}";
-        }
-    }
-
-    public async Task ImportLocalFilesAsync(IEnumerable<string> paths)
-    {
-        await AnalyzeAndAddFilesAsync(paths, "Local File");
-        if (Leaderboard.Count > 0) CurrentStep = WizardStep.Results;
-    }
-
-    private async Task AnalyzeAndAddFilesAsync(IEnumerable<string> paths, string sourceLabel, string? forcedConfigId = null, string? liveLensHint = null)
-    {
-        int added = 0;
-        foreach (string path in paths)
-        {
-            if (!File.Exists(path)) continue;
-            try
-            {
-                var (metrics, metadata, thumb) = await Task.Run(() => _analyzer.AnalyzeFile(path, sourceLabel, liveLensHint));
-                CalibrationCandidateConfig config = ResolveCandidateConfig(forcedConfigId);
-
-                var sample = new CapturedSampleResult
-                {
-                    CandidateConfig = config,
-                    ImagePath = path,
-                    Metadata = metadata,
-                    Metrics = metrics,
-                    ThumbnailBitmap = thumb,
-                    CapturedLocalTime = DateTime.Now
-                };
-
-                CapturedSamples.Insert(0, sample);
-                if (BaselineSample is null || config.Id.Contains("baseline", StringComparison.OrdinalIgnoreCase))
-                {
-                    BaselineSample ??= sample;
-                    if (config.Id.Contains("baseline", StringComparison.OrdinalIgnoreCase))
-                    {
-                        BaselineSample = sample;
-                    }
-                }
-                added++;
-            }
-            catch (Exception ex)
-            {
-                SweepStatusText = $"Failed to analyze {Path.GetFileName(path)}: {ex.Message}";
+                DraftHardware.CopyFrom(_preSessionHardwareSettings);
+                await _ddcService.ApplyHardwareSettingsAsync(monitor.DisplayKey, _preSessionHardwareSettings).ConfigureAwait(true);
             }
         }
-
-        if (added > 0)
+        catch
         {
-            RecomputeLeaderboard();
-            SweepStatusText = $"Scored {CapturedSamples.Count} capture(s) · Best: {BestEntry?.Config.Name} ({BestEntry?.OverallFormatted}/100)";
         }
-        RaiseCommands();
     }
 
     public void ClearSamples()
     {
         CapturedSamples.Clear();
         Leaderboard.Clear();
-        BestEntry = null;
-        SelectedComparisonEntry = null;
         BaselineSample = null;
-        RecordedVideosCount = 0;
-        RecommendationSummary = "Capture at least 2 configurations to calculate the best human-eye settings.";
-        RaiseCommands();
+        SelectedComparisonEntry = null;
+        WinningEntry = null;
+        LastCapturedSample = null;
+        LastCaptureThumbnail = null;
+        QualityFramedOk = false;
+        QualityFocusOk = false;
+        QualityShutterOk = false;
+        QualityExposureOk = false;
+        LastCaptureAllGood = false;
+        CaptureGuidanceText = "Cleared captures — ready to shoot again.";
+        RecommendationSummary = "Capture photos across candidate configs to compute the ranked OLED recommendation.";
+        SweepProgressPercent = 0;
+        RaiseCommandStates();
+        SyncServerMetadata();
     }
 
     public async Task ApplyOptimalConfigAsync()
     {
-        if (BestEntry is null || _parent.SelectedMonitor is null) return;
+        if (WinningEntry is null || SelectedMonitor is null)
+            return;
 
-        CalibrationCandidateConfig winner = BestEntry.Config;
-        _parent.SelectedMonitor.DraftSettings.CopyFrom(winner.DisplaySettings);
-        _parent.GlobalDraftSettings.CopyFrom(winner.GlobalSettings);
-        _parent.ApplyToWindows(allowAutoInspect: false);
+        CalibrationCandidateConfig winner = WinningEntry.Config;
+        SelectedMonitor.DraftSettings.CopyFrom(winner.DisplaySettings);
+        _mainVm.GlobalDraftSettings.CopyFrom(winner.GlobalSettings);
+        _mainVm.ApplyToWindows(allowAutoInspect: false);
 
-        string hwText = "Monitor OSD unchanged";
         if (winner.HardwareSettings is { IsSupported: true } hw)
         {
             DraftHardware.CopyFrom(hw);
-            await _ddcService.ApplyHardwareSettingsAsync(_parent.SelectedMonitor.DisplayKey, hw);
-            hwText = $"Monitor DDC/CI: {hw.Summary}";
+            await _ddcService.ApplyHardwareSettingsAsync(SelectedMonitor.DisplayKey, hw).ConfigureAwait(true);
         }
 
-        AppliedSummaryText = $"Applied '{winner.Name}' ({BestEntry.OverallFormatted}/100) to {_parent.SelectedMonitor.DisplayKey} · {hwText}";
-        SweepStatusText = AppliedSummaryText;
-        CurrentStep = WizardStep.Applied;
+        AppliedSummaryText = $"Applied '{winner.Name}' ({winner.ParameterSummary}) to {SelectedMonitor.FriendlyName}. " +
+                             $"Overall optical score: {WinningEntry.OverallFormatted}/100.";
+        CurrentStep = CalibrationWizardStep.Applied;
     }
 
     public void LoadOptimalIntoTuner()
     {
-        if (BestEntry is null || _parent.SelectedMonitor is null) return;
-        _parent.SelectedMonitor.DraftSettings.CopyFrom(BestEntry.Config.DisplaySettings);
-        _parent.GlobalDraftSettings.CopyFrom(BestEntry.Config.GlobalSettings);
-        _parent.SelectedMonitor.NotifyDraftComparisonChanged();
-        _parent.OpenAdvancedTuner();
+        if (WinningEntry is null || SelectedMonitor is null)
+            return;
+
+        SelectedMonitor.DraftSettings.CopyFrom(WinningEntry.Config.DisplaySettings);
+        _mainVm.GlobalDraftSettings.CopyFrom(WinningEntry.Config.GlobalSettings);
+        _mainVm.OpenAdvancedTuner();
+    }
+
+    public async Task RestoreOriginalFromWizardAsync()
+    {
+        if (_mainVm.OriginalBackup is not null)
+            _mainVm.RestoreBackup(_mainVm.OriginalBackup, allowAutoInspect: false);
+
+        await RestoreOriginalHardwareAsync().ConfigureAwait(true);
+        AppliedSummaryText = "Restored original pre-OledLens Windows font & monitor OSD settings.";
+    }
+
+    private void RebuildCandidates()
+    {
+        DisplayFontSettings baseOs = (SelectedMonitor?.AppliedSettings ?? new DisplayFontSettings()).Clone();
+        GlobalFontSmoothingSettings baseGlobal = _mainVm.GlobalAppliedSettings.Clone();
+        MonitorHardwareSettings? baseHw = OriginalHardware.IsSupported ? OriginalHardware.Clone() : null;
+
+        IReadOnlyList<CalibrationCandidateConfig> built = _engine.BuildSweepConfigs(
+            SelectedSweepPreset,
+            baseOs,
+            baseGlobal,
+            baseHw,
+            IncludeHardwareInSweep);
+
+        SweepCandidates.Clear();
+        foreach (var cand in built)
+            SweepCandidates.Add(cand);
+
+        _activeCandidateIndex = 0;
+        ActiveCandidate = SweepCandidates.FirstOrDefault();
+        RaiseCommandStates();
+        SyncServerMetadata();
     }
 
     private void RecomputeLeaderboard()
     {
-        IReadOnlyList<OptimizationLeaderboardEntry> ranked = _optimizer.RankConfigurations(CapturedSamples);
+        IReadOnlyList<OptimizationLeaderboardEntry> ranked = _engine.RankConfigurations(CapturedSamples);
         Leaderboard.Clear();
-        foreach (OptimizationLeaderboardEntry entry in ranked)
-        {
+        foreach (var entry in ranked)
             Leaderboard.Add(entry);
-        }
 
-        BestEntry = Leaderboard.FirstOrDefault();
-        SelectedComparisonEntry = BestEntry;
+        BaselineSample ??= CapturedSamples.FirstOrDefault();
+        WinningEntry = Leaderboard.FirstOrDefault();
+        SelectedComparisonEntry = WinningEntry;
 
-        if (BestEntry is not null)
+        if (WinningEntry is not null)
         {
-            OptimizationLeaderboardEntry? runnerUp = Leaderboard.Skip(1).FirstOrDefault();
-            string delta = runnerUp is not null
-                ? $" (+{BestEntry.WeightedOverallScore - runnerUp.WeightedOverallScore:0.0} pts ahead of #{runnerUp.Rank})"
-                : string.Empty;
-
-            RecommendationSummary =
-                $"Winner: {BestEntry.Config.Name} — {BestEntry.OverallFormatted}/100{delta}. " +
-                $"Fringing {BestEntry.FringingFormatted}, Ringing Freedom {BestEntry.RingingFormatted}, Acutance {BestEntry.AcutanceFormatted}. {BestEntry.SummaryNotes}";
+            RecommendationSummary = $"Winner: {WinningEntry.Config.Name} ({WinningEntry.OverallFormatted}/100) · " +
+                                    $"Fringing {WinningEntry.FringingFormatted} · Ringing Free {WinningEntry.RingingFormatted} · " +
+                                    $"Acutance {WinningEntry.AcutanceFormatted} across {WinningEntry.CaptureCount} capture(s).";
         }
     }
 
-    private CalibrationCandidateConfig ResolveCandidateConfig(string? configId)
+    private void SyncServerMetadata()
     {
-        if (!string.IsNullOrWhiteSpace(configId))
-        {
-            CalibrationCandidateConfig? match = SweepCandidates.FirstOrDefault(c => string.Equals(c.Id, configId, StringComparison.OrdinalIgnoreCase));
-            if (match is not null) return match;
-        }
-
-        if (ActiveCandidate is not null) return ActiveCandidate;
-
-        MonitorInfoModel? mon = _parent.SelectedMonitor;
-        return new CalibrationCandidateConfig
-        {
-            Id = "manual",
-            Name = "Active Windows Config",
-            DisplaySettings = (mon?.AppliedSettings ?? DisplayFontSettings.WindowsDefault()).Clone(),
-            GlobalSettings = _parent.GlobalAppliedSettings.Clone(),
-            HardwareSettings = DraftHardware.IsSupported ? DraftHardware.Clone() : null
-        };
+        _server.CurrentTargetLabel = ActiveCandidate?.Name ?? "Ready — start guided calibration";
+        _server.CurrentTargetSubtitle = ActiveCandidate?.ParameterSummary ?? string.Empty;
+        _server.CurrentCandidateIndex = SweepCandidates.Count > 0 ? _activeCandidateIndex + 1 : 0;
+        _server.TotalCandidates = SweepCandidates.Count;
+        _server.CapturedCount = CapturedSamples.Count;
+        _server.SessionPhase = CurrentStep.ToString();
+        _server.QualityFramedOk = QualityFramedOk;
+        _server.QualityFocusOk = QualityFocusOk;
+        _server.QualityShutterOk = QualityShutterOk;
+        _server.QualityExposureOk = QualityExposureOk;
+        _server.QualityStatusText = CaptureGuidanceText;
     }
 
-    private void Server_PhotoCaptured(object? sender, PhoneCaptureReceivedEventArgs e)
+    private static string BuildQualityGuidance(
+        OpticalMetrics metrics,
+        CaptureMetadata metadata,
+        bool framedOk,
+        bool focusOk,
+        bool shutterOk,
+        bool exposureOk,
+        bool allGood)
     {
-        Application.Current?.Dispatcher.InvokeAsync(async () =>
-        {
-            await AnalyzeAndAddFilesAsync([e.FilePath], e.CaptureMode, e.ConfigId, e.LensLabel);
-
-            if (_awaitingCaptureTcs is not null &&
-                (!e.TriggerId.HasValue || !_awaitingTriggerId.HasValue || e.TriggerId == _awaitingTriggerId))
-            {
-                _awaitingCaptureTcs.TrySetResult(e);
-            }
-        });
+        if (!framedOk)
+            return "Markers missed — frame all 4 colored corner squares inside the photo.";
+        if (!focusOk)
+            return $"Soft focus ({metrics.FocusConfidence * 100:0}%) — hold steady and tap the text on iPhone.";
+        if (!shutterOk)
+            return "OLED PWM/refresh banding risk — shoot slightly farther or use 1x Main lens.";
+        if (!exposureOk)
+            return $"Highlights clipped ({metadata.ExposureTimeSec:0.000}s) — tap target text on iPhone to meter.";
+        return allGood
+            ? $"Locked ({metrics.OverallScore:0.0}/100) — {metrics.DiagnosticNotes.FirstOrDefault() ?? "Crisp OLED sample."}"
+            : "Captured.";
     }
 
-    private void Server_HeartbeatReceived(object? sender, PhoneHeartbeatEventArgs e)
+    private static CalibrationCandidateConfig CreateFallbackCandidate() => new()
     {
-        Application.Current?.Dispatcher.InvokeAsync(() =>
-        {
-            PhoneConnectionText = $"Connected: {e.DeviceName} ({e.Mode})";
-            PhoneActiveLens = e.ActiveLens;
-        });
+        Id = "fallback",
+        Name = "Active Display Configuration",
+        DisplaySettings = new DisplayFontSettings(),
+        GlobalSettings = GlobalFontSmoothingSettings.WindowsDefault()
+    };
+
+    private static Task InvokeOnUiAsync(Func<Task> action)
+    {
+        var disp = Application.Current?.Dispatcher;
+        if (disp is null || disp.CheckAccess())
+            return action();
+        return disp.InvokeAsync(action).Task.Unwrap();
     }
 
-    private void Server_TelemetryReceived(object? sender, PhoneAlignmentTelemetry t)
-    {
-        Application.Current?.Dispatcher.InvokeAsync(() =>
-        {
-            IsPhoneConnected = true;
-            IsPhoneAligned = t.IsAligned;
-            AlignFrameOk = t.FrameOk;
-            AlignDistanceOk = t.DistanceOk;
-            AlignLevelOk = t.LevelOk;
-            AlignFocusOk = t.FocusOk;
-            AlignSteadyOk = t.SteadyOk;
-            AlignGuidanceText = t.GuidanceText;
-            PhoneActiveLens = t.ActiveLens;
-            IsPhoneRecording = t.IsRecording;
-
-            if (!string.IsNullOrEmpty(t.PreviewJpegBase64))
-            {
-                try
-                {
-                    byte[] bytes = Convert.FromBase64String(t.PreviewJpegBase64);
-                    using var ms = new MemoryStream(bytes);
-                    var bmp = new BitmapImage();
-                    bmp.BeginInit();
-                    bmp.CacheOption = BitmapCacheOption.OnLoad;
-                    bmp.StreamSource = ms;
-                    bmp.EndInit();
-                    bmp.Freeze();
-                    LivePhonePreviewBitmap = bmp;
-                }
-                catch
-                {
-                    // Ignore malformed preview frame.
-                }
-            }
-
-            if (CurrentStep == WizardStep.Connect)
-            {
-                CurrentStep = WizardStep.Align;
-            }
-        });
-    }
-
-    private void Server_RemoteSweepRequested(object? sender, string lens)
-    {
-        Application.Current?.Dispatcher.InvokeAsync(() =>
-        {
-            PhoneActiveLens = lens;
-            if (!IsSweepRunning)
-            {
-                CurrentStep = WizardStep.Capture;
-                _ = RunAutoSweepAsync();
-            }
-        });
-    }
-
-    private void Server_VideoRecorded(object? sender, PhoneVideoRecordedEventArgs e)
-    {
-        Application.Current?.Dispatcher.InvokeAsync(() =>
-        {
-            RecordedVideosCount++;
-            SweepStatusText = $"Saved iPhone recording ({Path.GetFileName(e.FilePath)}) + analyzed video keyframes.";
-            if (Leaderboard.Count > 0 && !IsSweepRunning)
-            {
-                CurrentStep = WizardStep.Results;
-            }
-        });
-    }
-
-    private void SyncServerAndTargetWindow()
-    {
-        CalibrationCandidateConfig? cand = ActiveCandidate;
-        if (cand is not null)
-        {
-            _server.UpdateActiveTarget(
-                cand.Id,
-                cand.Name,
-                IsSweepRunning ? "Running" : CurrentStep.ToString(),
-                activeStep: (int)CurrentStep + 1,
-                progressText: IsSweepRunning ? $"{ActiveCandidateIndex + 1} of {SweepCandidates.Count}" : string.Empty,
-                latestScoreText: BestEntry is not null ? $"{BestEntry.OverallFormatted}/100" : string.Empty);
-
-            _targetWindow?.UpdateTargetConfig(cand, _parent.SelectedMonitor);
-        }
-    }
-
-    private void RefreshQrCode()
-    {
-        if (!IsServerRunning)
-        {
-            QrCodeBitmap = null;
-            return;
-        }
-
-        string url = ActiveQrUrl;
-        QrCodeBitmap = PhoneCameraServer.GenerateQrCode(url);
-        OnPropertyChanged(nameof(ActiveQrUrl));
-    }
-
-    private void RaiseCommands()
+    private void RaiseCommandStates()
     {
         StartServerCommand.RaiseCanExecuteChanged();
         StopServerCommand.RaiseCanExecuteChanged();
-        InstallLocalCaCommand.RaiseCanExecuteChanged();
-        RemoveLocalCaCommand.RaiseCanExecuteChanged();
-        RefreshUsbStatusCommand.RaiseCanExecuteChanged();
         ApplyHardwareCommand.RaiseCanExecuteChanged();
         RestoreOriginalHardwareCommand.RaiseCanExecuteChanged();
-        RunAutoSweepCommand.RaiseCanExecuteChanged();
-        StartGuidedSweepCommand.RaiseCanExecuteChanged();
-        CancelSweepCommand.RaiseCanExecuteChanged();
+        StartGuidedSessionCommand.RaiseCanExecuteChanged();
+        CancelSessionCommand.RaiseCanExecuteChanged();
+        FinishSessionToResultsCommand.RaiseCanExecuteChanged();
         StepNextCandidateCommand.RaiseCanExecuteChanged();
         StepPrevCandidateCommand.RaiseCanExecuteChanged();
         ClearSamplesCommand.RaiseCanExecuteChanged();
@@ -1134,23 +1002,22 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposabl
 
     public async ValueTask DisposeAsync()
     {
-        _sweepCts?.Cancel();
+        await _server.DisposeAsync().ConfigureAwait(false);
         _targetWindow?.Close();
-        await _server.DisposeAsync();
-        if (AutoRemoveCaOnExit)
-        {
-            _caService.UninstallCaAndDestroyKeys(out _);
-        }
+        _targetWindow = null;
     }
 
     public void Dispose()
     {
-        _sweepCts?.Cancel();
-        _targetWindow?.Close();
         _server.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        if (AutoRemoveCaOnExit)
+        if (_targetWindow is not null)
         {
-            _caService.UninstallCaAndDestroyKeys(out _);
+            var disp = _targetWindow.Dispatcher;
+            if (disp.CheckAccess())
+                _targetWindow.Close();
+            else
+                disp.Invoke(() => _targetWindow?.Close());
+            _targetWindow = null;
         }
     }
 }

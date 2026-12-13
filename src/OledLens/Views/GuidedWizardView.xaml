@@ -61,7 +61,7 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button Content="1. Connect &amp; Trust" Command="{Binding GoToStepCommand}" CommandParameter="Connect">
+                    <Button Content="1. Connect iPhone" Command="{Binding GoToStepCommand}" CommandParameter="Connect">
                         <Button.Style>
                             <Style TargetType="Button" BasedOn="{StaticResource StepChipStyle}">
                                 <Style.Triggers>
@@ -74,7 +74,7 @@
                             </Style>
                         </Button.Style>
                     </Button>
-                    <Button Content="2. Line Up" Command="{Binding GoToStepCommand}" CommandParameter="Align">
+                    <Button Content="2. Prepare Target" Command="{Binding GoToStepCommand}" CommandParameter="Prepare">
                         <Button.Style>
                             <Style TargetType="Button" BasedOn="{StaticResource StepChipStyle}">
                                 <Style.Triggers>
@@ -87,7 +87,7 @@
                             </Style>
                         </Button.Style>
                     </Button>
-                    <Button Content="3. Capture &amp; Record" Command="{Binding GoToStepCommand}" CommandParameter="Capture">
+                    <Button Content="3. Capture" Command="{Binding GoToStepCommand}" CommandParameter="Capture">
                         <Button.Style>
                             <Style TargetType="Button" BasedOn="{StaticResource StepChipStyle}">
                                 <Style.Triggers>
@@ -147,9 +147,9 @@
             </Grid>
         </Border>
 
-        <!-- STEP 1: CONNECT IPHONE & LOCAL CA TRUST -->
+        <!-- STEP 1: CONNECT IPHONE (PLAIN HTTP + USB DCIM) -->
         <Grid Grid.Row="1" Visibility="{Binding IsStepConnect, Converter={StaticResource BoolToVis}}">
-            <Border Style="{StaticResource CardStyle}" MaxWidth="880" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24">
+            <Border Style="{StaticResource CardStyle}" MaxWidth="860" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -157,85 +157,49 @@
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
 
-                    <!-- QR Code + Switcher (Camera HUD vs 1-Time iPhone CA Profile) -->
+                    <!-- Single Plain-HTTP QR Code -->
                     <StackPanel Grid.Column="0" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding ActiveQrModeLabel}" FontSize="11.5" FontWeight="SemiBold"
+                        <TextBlock Text="Scan with iPhone Camera" FontSize="12" FontWeight="SemiBold"
                                    Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Center" Margin="0,0,0,6" />
                         <Border Width="220" Height="220" CornerRadius="12" Background="#FFFFFF" Padding="10"
                                 BorderBrush="{StaticResource AccentBrush}" BorderThickness="2">
                             <Image Source="{Binding QrCodeBitmap}" Stretch="Uniform" />
                         </Border>
-                        <CheckBox Content="Show 1-Time iPhone CA Profile QR (HTTP)"
-                                  IsChecked="{Binding ShowCaProfileQr, Mode=TwoWay}"
-                                  FontSize="11.5"
-                                  Margin="0,10,0,4"
-                                  HorizontalAlignment="Center" />
-                        <CheckBox Content="Use HTTPS Guided HUD"
-                                  IsChecked="{Binding UseHttpsQr, Mode=TwoWay}"
-                                  FontSize="11.5"
-                                  HorizontalAlignment="Center" />
+                        <TextBlock Text="{Binding HttpUrl, FallbackValue='http://...'}"
+                                   FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}"
+                                   HorizontalAlignment="Center" Margin="0,8,0,0" />
                     </StackPanel>
 
-                    <!-- Instructions, CNG CA Controls & Connection Status -->
+                    <!-- Plain-HTTP Instructions & USB Import -->
                     <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                        <TextBlock Text="Step 1 · Trusted Local HTTPS &amp; iPhone Camera HUD" FontSize="20" FontWeight="Bold" />
-                        <TextBlock Text="OledLens uses a local, non-exportable Windows CNG CA strictly restricted to private LAN/USB subnets so you can install &amp; remove trust inside this wizard."
+                        <TextBlock Text="Step 1 · Connect Your iPhone (Plain HTTP — Zero Cert Prompts)" FontSize="19.5" FontWeight="Bold" />
+                        <TextBlock Text="Uses iPhone Safari's native camera picker over direct local HTTP — full-resolution photos, real lenses, and EXIF telemetry with zero TLS certificate errors."
                                    FontSize="12.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,6,0,12" />
 
-                        <!-- Windows Local CA Lifecycle Card -->
-                        <Border Padding="12" CornerRadius="8" Margin="0,0,0,10" BorderThickness="1.5">
-                            <Border.Style>
-                                <Style TargetType="Border">
-                                    <Setter Property="Background" Value="#332613" />
-                                    <Setter Property="BorderBrush" Value="{StaticResource WarningBrush}" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding IsWindowsCaTrusted}" Value="True">
-                                            <Setter Property="Background" Value="#113324" />
-                                            <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Border.Style>
+                        <Border Style="{StaticResource ElevatedCardStyle}" Padding="13" Margin="0,0,0,12">
                             <StackPanel>
-                                <TextBlock Text="{Binding CaTrustStatusText}" FontSize="12" FontWeight="Bold" />
-                                <TextBlock Text="Windows CNG (Non-Exportable) · Critical Name Constraints: localhost, .local, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 only."
-                                           FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,3,0,8" />
-                                <WrapPanel>
-                                    <Button Style="{StaticResource PrimaryButtonStyle}"
-                                            Content="Install Local CA (Windows)"
-                                            Command="{Binding InstallLocalCaCommand}"
-                                            Padding="10,5" FontSize="11.5" Margin="0,0,8,0" />
-                                    <Button Style="{StaticResource DangerButtonStyle}"
-                                            Content="Remove CA &amp; Destroy Keys"
-                                            Command="{Binding RemoveLocalCaCommand}"
-                                            Padding="10,5" FontSize="11.5" />
-                                </WrapPanel>
+                                <TextBlock Text="How It Works (30-Second Setup)" FontSize="12" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" />
+                                <TextBlock Text="1. Scan the QR code with your iPhone Camera app and open the link in Safari (no warnings, no profiles needed).&#x0a;2. Tap 'Next: Prepare Target →' to display the 4-corner OLED calibration chart and start the guided sweep.&#x0a;3. Tap 'Take Photo of Target' in Safari for each config — OledLens scores framing, focus, banding &amp; clarity live."
+                                           FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,5,0,0" LineHeight="18" />
                             </StackPanel>
                         </Border>
 
-                        <!-- iPhone CA Trust Note -->
-                        <Border Style="{StaticResource ElevatedCardStyle}" Padding="11" Margin="0,0,0,10">
-                            <StackPanel>
-                                <TextBlock Text="On Your iPhone (1-Time Profile Install — Removable in Step 5):" FontSize="12" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" />
-                                <TextBlock Text="1. Check 'Show 1-Time iPhone CA Profile QR' on the left &amp; scan to install OledLens Local CA (then Settings → General → About → Certificate Trust Settings).&#x0a;2. Uncheck to show the HTTPS Guided Camera HUD QR &amp; scan — zero certificate warnings!"
-                                           FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,4,0,0" />
-                            </StackPanel>
-                        </Border>
-
-                        <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,8">
-                            <Run Text="QR URL: " />
-                            <Run Text="{Binding ActiveQrUrl, Mode=OneWay}" Foreground="{StaticResource TextPrimaryBrush}" FontWeight="SemiBold" />
-                        </TextBlock>
-
-                        <Border Padding="9,6" CornerRadius="7" Margin="0,0,0,12" Background="#172230" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
+                        <Border Padding="9,7" CornerRadius="7" Margin="0,0,0,8" Background="#172230" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
                             <TextBlock Text="{Binding PhoneConnectionText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" />
+                        </Border>
+
+                        <Border Padding="9,6" CornerRadius="7" Margin="0,0,0,12" Background="#121A26" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
+                            <Grid>
+                                <TextBlock Text="{Binding UsbStatusText}" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,80,0" />
+                                <Button Content="Refresh USB" Command="{Binding RefreshUsbStatusCommand}" HorizontalAlignment="Right" Padding="8,3" FontSize="11" />
+                            </Grid>
                         </Border>
 
                         <WrapPanel>
                             <Button Style="{StaticResource PrimaryButtonStyle}"
-                                    Content="Next: Line Up Target →"
+                                    Content="Next: Prepare Target →"
                                     Command="{Binding GoToStepCommand}"
-                                    CommandParameter="Align"
+                                    CommandParameter="Prepare"
                                     Margin="0,0,8,6" />
                             <Button Content="Pull Photos from USB iPhone"
                                     Command="{Binding ImportFromUsbIphoneCommand}"
@@ -288,13 +252,13 @@
                 </DockPanel>
             </Border>
 
-            <!-- Right: Mirrored iPhone Viewfinder + 5 Green/Red Indicators + Step Controls -->
+            <!-- Right: Last Capture Inspection + 4 Green/Red Quality Checks + Session Controls -->
             <Border Grid.Column="2" Style="{StaticResource CardStyle}" Padding="14">
                 <DockPanel LastChildFill="True">
                     <!-- Bottom Action Controls -->
                     <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
                         <!-- Step 2 Controls -->
-                        <StackPanel Visibility="{Binding IsStepAlign, Converter={StaticResource BoolToVis}}">
+                        <StackPanel Visibility="{Binding IsStepPrepare, Converter={StaticResource BoolToVis}}">
                             <TextBlock Text="Sweep Depth" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
                             <ComboBox ItemsSource="{Binding SweepPresetOptions}"
                                       SelectedItem="{Binding SelectedSweepPreset, Mode=TwoWay}"
@@ -303,13 +267,17 @@
                                       IsChecked="{Binding IncludeHardwareInSweep, Mode=TwoWay}"
                                       FontSize="11.5"
                                       Margin="0,0,0,6" />
+                            <CheckBox Content="Auto-advance PC to next candidate on locked photo"
+                                      IsChecked="{Binding AutoAdvanceAfterCapture, Mode=TwoWay}"
+                                      FontSize="11.5"
+                                      Margin="0,0,0,6" />
                             <TextBlock Text="{Binding OriginalHardware.Summary, StringFormat='Current Monitor OSD: {0}'}"
                                        FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,10" />
                             <Button Style="{StaticResource PrimaryButtonStyle}"
-                                    Content="Start Guided Auto-Sweep →"
-                                    Command="{Binding StartGuidedSweepCommand}"
+                                    Content="Start Guided Calibration →"
+                                    Command="{Binding StartGuidedSessionCommand}"
                                     Margin="0,0,0,6" />
-                            <Button Content="Manual Capture / Record Mode →"
+                            <Button Content="Step Manually in Capture Mode →"
                                     Command="{Binding GoToStepCommand}"
                                     CommandParameter="Capture" />
                         </StackPanel>
@@ -340,72 +308,76 @@
                                     <ColumnDefinition Width="6" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <Button Grid.Column="0" Style="{StaticResource DangerButtonStyle}" Content="Cancel Sweep" Command="{Binding CancelSweepCommand}" />
-                                <Button Grid.Column="2" Style="{StaticResource PrimaryButtonStyle}" Content="View Results →" Command="{Binding GoToStepCommand}" CommandParameter="Results" />
+                                <Button Grid.Column="0" Style="{StaticResource DangerButtonStyle}" Content="Cancel &amp; Restore" Command="{Binding CancelSessionCommand}" />
+                                <Button Grid.Column="2" Style="{StaticResource PrimaryButtonStyle}" Content="View Results →" Command="{Binding FinishSessionToResultsCommand}" />
                             </Grid>
                         </StackPanel>
                     </StackPanel>
 
-                    <!-- Top & Middle: Live iPhone Preview + 5 Green/Red Indicators -->
+                    <!-- Top & Middle: Last iPhone Photo Preview + 4 Green/Red Quality Pills -->
                     <StackPanel>
                         <Grid Margin="0,0,0,6">
-                            <TextBlock Text="Live iPhone Viewfinder" FontSize="13.5" FontWeight="SemiBold" />
-                            <TextBlock Text="{Binding PhoneActiveLens}" HorizontalAlignment="Right" FontSize="11.5" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center" />
+                            <TextBlock Text="Latest iPhone Photo Analysis" FontSize="13.5" FontWeight="SemiBold" />
+                            <TextBlock Text="{Binding LastCapturedSample.ScoreFormatted, StringFormat='{}{0}/100', FallbackValue='--'}"
+                                       HorizontalAlignment="Right" FontSize="12" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center" />
                         </Grid>
 
                         <Border Height="175" CornerRadius="8" Background="#000000" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" Margin="0,0,0,8" ClipToBounds="True">
                             <Grid>
-                                <Image Source="{Binding LivePhonePreviewBitmap}" Stretch="Uniform" />
-                                <TextBlock Text="Waiting for live iPhone HUD stream..."
+                                <Image Source="{Binding LastCaptureThumbnail}" Stretch="Uniform" />
+                                <TextBlock Text="Snap a target photo on iPhone&#x0a;(0.5x Macro or 1x Main)..."
                                            HorizontalAlignment="Center" VerticalAlignment="Center"
-                                           FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"
-                                           Visibility="{Binding IsPhoneConnected, Converter={StaticResource InvertedBoolToVis}}" />
-                                <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="8" Padding="7,3" CornerRadius="4"
-                                        Background="#99EF4444"
-                                        Visibility="{Binding IsPhoneRecording, Converter={StaticResource BoolToVis}}">
-                                    <TextBlock Text="● REC" FontSize="10.5" FontWeight="Bold" Foreground="#FFFFFF" />
-                                </Border>
+                                           TextAlignment="Center"
+                                           FontSize="11.5" Foreground="{StaticResource TextMutedBrush}">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding LastCaptureThumbnail}" Value="{x:Null}">
+                                                    <Setter Property="Visibility" Value="Visible" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
                             </Grid>
                         </Border>
 
-                        <!-- 5 Green/Red Alignment Pills -->
+                        <!-- 4 Green/Red Photo Quality Pills -->
                         <WrapPanel Margin="0,0,0,6">
-                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding AlignFrameOk}">
-                                <TextBlock Text="Frame" FontSize="11" FontWeight="Bold" />
+                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding QualityFramedOk}">
+                                <TextBlock Text="Framed" FontSize="11" FontWeight="Bold" />
                             </Border>
-                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding AlignDistanceOk}">
-                                <TextBlock Text="Distance" FontSize="11" FontWeight="Bold" />
-                            </Border>
-                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding AlignLevelOk}">
-                                <TextBlock Text="Level" FontSize="11" FontWeight="Bold" />
-                            </Border>
-                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding AlignFocusOk}">
+                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding QualityFocusOk}">
                                 <TextBlock Text="Focus" FontSize="11" FontWeight="Bold" />
                             </Border>
-                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding AlignSteadyOk}">
-                                <TextBlock Text="Steady" FontSize="11" FontWeight="Bold" />
+                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding QualityShutterOk}">
+                                <TextBlock Text="Shutter" FontSize="11" FontWeight="Bold" />
+                            </Border>
+                            <Border Style="{StaticResource AlignPillStyle}" Tag="{Binding QualityExposureOk}">
+                                <TextBlock Text="Exposure" FontSize="11" FontWeight="Bold" />
                             </Border>
                         </WrapPanel>
 
-                        <!-- Guidance Banner (Red -> Green) -->
+                        <!-- Guidance Banner (Red -> Amber -> Green) -->
                         <Border CornerRadius="8" Padding="10,8" BorderThickness="1.5">
                             <Border.Style>
                                 <Style TargetType="Border">
                                     <Setter Property="Background" Value="#36161B" />
                                     <Setter Property="BorderBrush" Value="{StaticResource DangerBrush}" />
                                     <Style.Triggers>
-                                        <DataTrigger Binding="{Binding AlignFrameOk}" Value="True">
+                                        <DataTrigger Binding="{Binding QualityFramedOk}" Value="True">
                                             <Setter Property="Background" Value="#362812" />
                                             <Setter Property="BorderBrush" Value="{StaticResource WarningBrush}" />
                                         </DataTrigger>
-                                        <DataTrigger Binding="{Binding IsPhoneAligned}" Value="True">
+                                        <DataTrigger Binding="{Binding LastCaptureAllGood}" Value="True">
                                             <Setter Property="Background" Value="#113324" />
                                             <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}" />
                                         </DataTrigger>
                                     </Style.Triggers>
                                 </Style>
                             </Border.Style>
-                            <TextBlock Text="{Binding AlignGuidanceText}" FontSize="12.5" FontWeight="Bold" />
+                            <TextBlock Text="{Binding CaptureGuidanceText}" FontSize="12" FontWeight="SemiBold" />
                         </Border>
                     </StackPanel>
                 </DockPanel>
@@ -514,7 +486,7 @@
             </Border>
         </Grid>
 
-        <!-- STEP 5: APPLIED & CLEANUP LOCAL CA -->
+        <!-- STEP 5: APPLIED -->
         <Grid Grid.Row="1" Visibility="{Binding IsStepApplied, Converter={StaticResource BoolToVis}}">
             <Border Style="{StaticResource CardStyle}" BorderBrush="{StaticResource SuccessBrush}" MaxWidth="740" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="26">
                 <StackPanel>
@@ -524,39 +496,7 @@
                     <TextBlock Text="Your OLED Font &amp; Monitor Settings Are Live" FontSize="22" FontWeight="Bold" />
                     <TextBlock Text="{Binding AppliedSummaryText}" FontSize="13.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,8,0,12" />
                     <TextBlock Text="Tip: Restart Chrome, Edge, or VS Code if open so they pick up the updated Windows DirectWrite parameters."
-                               FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,14" />
-
-                    <!-- Guided CA Cleanup Card so Trust Never Remains Indefinitely -->
-                    <Border Padding="14" CornerRadius="9" Margin="0,0,0,16" BorderThickness="1.5">
-                        <Border.Style>
-                            <Style TargetType="Border">
-                                <Setter Property="Background" Value="#113324" />
-                                <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}" />
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsWindowsCaTrusted}" Value="True">
-                                        <Setter Property="Background" Value="#332613" />
-                                        <Setter Property="BorderBrush" Value="{StaticResource WarningBrush}" />
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Border.Style>
-                        <StackPanel>
-                            <TextBlock Text="Security Cleanup · Local HTTPS Certificate Authority" FontSize="13" FontWeight="Bold" Margin="0,0,0,4" />
-                            <TextBlock Text="{Binding CaTrustStatusText}" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,8" />
-                            <WrapPanel Margin="0,0,0,8">
-                                <Button Style="{StaticResource PrimaryButtonStyle}"
-                                        Content="Remove Local HTTPS CA &amp; Destroy CNG Keys (Recommended)"
-                                        Command="{Binding RemoveLocalCaCommand}"
-                                        Margin="0,0,10,4" />
-                                <CheckBox Content="Auto-remove Local CA whenever OledLens closes"
-                                          IsChecked="{Binding AutoRemoveCaOnExit, Mode=TwoWay}"
-                                          VerticalAlignment="Center"
-                                          FontSize="12" />
-                            </WrapPanel>
-                            <TextBlock Text="iPhone cleanup: If you installed the OledLens Local CA profile on your iPhone, remove it in Settings → General → VPN &amp; Device Management."
-                                       FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
-                        </StackPanel>
-                    </Border>
+                               FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,18" />
 
                     <WrapPanel>
                         <Button Content="Fine-Tune in Manual Tuner"
