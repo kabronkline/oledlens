@@ -50,6 +50,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly Action? _launchInspectWindow;
     private readonly Func<bool>? _isInspectWindowOpen;
     private readonly Action? _closeInspectWindow;
+    private readonly bool _autoStartCameraServer;
     private bool _isSyncingGdi;
     private int _applyCounter;
 
@@ -444,7 +445,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public RelayCommand ResetCalibrationCommand { get; }
 
     public MainViewModel()
-        : this(new FontRegistryService(), new BackupService(), new DirectWritePreviewRenderer(), CreateDefaultInspectLauncher(), new DdcCiMonitorService(), new UsbIphoneImporter())
+        : this(new FontRegistryService(), new BackupService(), new DirectWritePreviewRenderer(), CreateDefaultInspectLauncher(), new DdcCiMonitorService(), new UsbIphoneImporter(), autoStartCameraServer: true)
     {
     }
 
@@ -460,11 +461,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         DirectWritePreviewRenderer previewRenderer,
         (Action Launch, Func<bool> IsOpen, Action Close)? inspectCallbacks = null,
         IDdcCiMonitorService? ddcService = null,
-        IUsbIphoneImporter? usbImporter = null)
+        IUsbIphoneImporter? usbImporter = null,
+        bool autoStartCameraServer = false)
     {
         _registryService = registryService;
         _monitorService = new MonitorService(registryService);
         _backupService = backupService;
+        _autoStartCameraServer = autoStartCameraServer;
         PreviewRenderer = previewRenderer;
         _launchInspectWindow = inspectCallbacks?.Launch;
         _isInspectWindowOpen = inspectCallbacks?.IsOpen;
@@ -553,6 +556,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 RecordAppliedSnapshot(0, "Initial Windows State");
             }
 
+            if (_autoStartCameraServer)
+            {
+                await CameraOptimizer.StartServerAsync();
+            }
             await CameraOptimizer.RefreshUsbStatusAsync();
 
             OnPropertyChanged(nameof(HasMultipleDisplaysWarning));

@@ -30,3 +30,18 @@ jobs:
 
       - name: Run Tests
         run: dotnet test OledLens.sln -c Release --no-build --verbosity normal
+
+      - name: Verify NSIS Installer Script
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress | Out-Null
+          }
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          New-Item -ItemType Directory -Force -Path "publish","release" | Out-Null
+          [System.IO.File]::WriteAllBytes((Join-Path (Resolve-Path "publish").Path "OledLens.exe"), [byte[]](0x4D, 0x5A))
+          $dummyExe = (Resolve-Path "publish/OledLens.exe").Path
+          $outExe = Join-Path (Resolve-Path "release").Path "OledLens-Setup-ci-check.exe"
+          & $makensis "/DVERSION=1.0.0" "/DEXE_PATH=$dummyExe" "/DOUT_FILE=$outExe" "installer/OledLens.nsi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

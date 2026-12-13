@@ -17,54 +17,63 @@ public enum WizardStep
     Applied = 4
 }
 
-public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
+public sealed class CameraOptimizerViewModel : ObservableObject, IAsyncDisposable, IDisposable
 {
-    private static readonly string[] ImageExtensions = [".jpg", ".jpeg", ".heic", ".png"];
-
     private readonly MainViewModel _parent;
     private readonly IFontRegistryService _registryService;
     private readonly IDdcCiMonitorService _ddcService;
     private readonly IUsbIphoneImporter _usbImporter;
+    private readonly LocalCertificateAuthorityService _caService;
     private readonly OpticalReadabilityAnalyzer _analyzer;
     private readonly CalibrationOptimizerEngine _optimizer;
+    private readonly PhoneCameraServer _server;
 
     private OpticalTargetWindow? _targetWindow;
-    private CancellationTokenSource? _pollCts;
-    private readonly SemaphoreSlim _captureLock = new(1, 1);
-
-    private HashSet<string> _seenUsbPhotoKeys = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _seenWatchFolderFiles = new(StringComparer.OrdinalIgnoreCase);
-    private bool _hasUsbBaseline;
-
-    private DisplayFontSettings? _savedOsSettings;
-    private GlobalFontSmoothingSettings? _savedGlobalSettings;
-    private MonitorHardwareSettings? _savedHardwareSettings;
+    private CancellationTokenSource? _sweepCts;
+    private TaskCompletionSource<PhoneCaptureReceivedEventArgs>? _awaitingCaptureTcs;
+    private long? _awaitingTriggerId;
 
     private WizardStep _currentStep = WizardStep.Connect;
+    private bool _isServerRunning;
+    private bool _useHttpsQr = true;
+    private bool _showCaProfileQr;
+    private string _httpUrl = "Starting...";
+    private string _httpsUrl = "Starting...";
+    private BitmapImage? _qrCodeBitmap;
+    private string _phoneConnectionText = "Waiting for iPhone to scan QR code...";
+    private string _phoneActiveLens = "Not connected";
 
-    // USB & Watch Folder state (zero browser / TLS certificates)
-    private bool _isUsbConnected;
+    // Local Windows CNG CA lifecycle (installable & removable directly in wizard)
+    private bool _isWindowsCaTrusted;
+    private string _caTrustStatusText = "Checking Local CA trust status...";
+    private bool _autoRemoveCaOnExit;
+
+    // USB WPD status (secondary/fallback photo pull)
     private bool _isUsbUnlocked;
-    private string _usbDeviceName = string.Empty;
-    private int _usbPhotoCount;
     private string _usbStatusText = "Checking USB iPhone connection...";
-    private string? _watchFolderPath;
+
+    // Live alignment telemetry from iPhone HUD
+    private bool _isPhoneConnected;
+    private bool _isPhoneAligned;
+    private bool _alignFrameOk;
+    private bool _alignDistanceOk;
+    private bool _alignLevelOk;
+    private bool _alignFocusOk;
+    private bool _alignSteadyOk;
+    private string _alignGuidanceText = "Scan the QR code with your iPhone, then point it at the 4 colored corner markers";
+    private BitmapImage? _livePhonePreviewBitmap;
+    private bool _isPhoneRecording;
+    private int _recordedVideosCount;
 
     private MonitorHardwareSettings _originalHardware = new();
     private MonitorHardwareSettings _draftHardware = new();
     private bool _includeHardwareInSweep = true;
     private SweepPreset _selectedSweepPreset = SweepPreset.QuickOledSweep;
-    private bool _autoPollUsbPhotos = true;
-    private bool _autoAdvanceAfterCapture = true;
     private int _activeCandidateIndex;
-    private bool _isSessionActive;
-    private string _sweepStatusText = "Ready — snap photos on your iPhone Camera app.";
+    private bool _isSweepRunning;
+    private string _sweepStatusText = "Ready — line up your iPhone until all 5 indicators turn green.";
     private double _sweepProgressPercent;
-    private string _sweepStepSummary = "Ready";
-
-    // Last analyzed photo quality indicators
-    private CapturedSampleResult? _lastCapturedSample;
-    private string _captureGuidanceText = "Snap a photo on your iPhone Camera app (1× or 0.5× Macro). OledLens pulls it over USB and scores it automatically.";
+    private string _sweepStepSummary = string.Empty;
 
     private OptimizationLeaderboardEntry? _bestEntry;
     private OptimizationLeaderboardEntry? _selectedComparisonEntry;
@@ -101,7 +110,8 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(IsStepAlignOrCapture));
                 OnPropertyChanged(nameof(IsStepResults));
                 OnPropertyChanged(nameof(IsStepApplied));
-                SyncTargetWindow();
+                RefreshCaTrustStatus();
+                SyncServerAndTargetWindow();
                 RaiseCommands();
             }
         }
@@ -115,10 +125,98 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
     public bool IsStepResults => CurrentStep == WizardStep.Results;
     public bool IsStepApplied => CurrentStep == WizardStep.Applied;
 
-    public bool IsUsbConnected
+    public bool IsServerRunning
     {
-        get => _isUsbConnected;
-        private set => SetProperty(ref _isUsbConnected, value);
+        get => _isServerRunning;
+        private set
+        {
+            if (SetProperty(ref _isServerRunning, value))
+            {
+                RaiseCommands();
+            }
+        }
+    }
+
+    public bool UseHttpsQr
+    {
+        get => _useHttpsQr;
+        set
+        {
+            if (SetProperty(ref _useHttpsQr, value))
+            {
+                RefreshQrCode();
+            }
+        }
+    }
+
+    public bool ShowCaProfileQr
+    {
+        get => _showCaProfileQr;
+        set
+        {
+            if (SetProperty(ref _showCaProfileQr, value))
+            {
+                OnPropertyChanged(nameof(ActiveQrUrl));
+                OnPropertyChanged(nameof(ActiveQrModeLabel));
+                RefreshQrCode();
+            }
+        }
+    }
+
+    public string HttpUrl
+    {
+        get => _httpUrl;
+        private set => SetProperty(ref _httpUrl, value);
+    }
+
+    public string HttpsUrl
+    {
+        get => _httpsUrl;
+        private set
+        {
+            if (SetProperty(ref _httpsUrl, value))
+            {
+                OnPropertyChanged(nameof(ActiveQrUrl));
+            }
+        }
+    }
+
+    public BitmapImage? QrCodeBitmap
+    {
+        get => _qrCodeBitmap;
+        private set => SetProperty(ref _qrCodeBitmap, value);
+    }
+
+    public string ActiveQrUrl => ShowCaProfileQr
+        ? (IsServerRunning ? $"{HttpUrl}/ca.mobileconfig" : HttpUrl)
+        : (UseHttpsQr ? HttpsUrl : HttpUrl);
+
+    public string ActiveQrModeLabel => ShowCaProfileQr
+        ? "iPhone 1-Time CA Profile QR (HTTP)"
+        : "Guided Camera HUD QR (HTTPS)";
+
+    public bool IsWindowsCaTrusted
+    {
+        get => _isWindowsCaTrusted;
+        private set
+        {
+            if (SetProperty(ref _isWindowsCaTrusted, value))
+            {
+                RaiseCommands();
+            }
+        }
+    }
+
+    public string CaTrustStatusText
+    {
+        get => _caTrustStatusText;
+        private set => SetProperty(ref _caTrustStatusText, value);
+    }
+
+    public bool AutoRemoveCaOnExit
+    {
+        get => _autoRemoveCaOnExit;
+        set => SetProperty(ref _autoRemoveCaOnExit, value);
     }
 
     public bool IsUsbUnlocked
@@ -127,42 +225,89 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _isUsbUnlocked, value);
     }
 
-    public string UsbDeviceName
-    {
-        get => _usbDeviceName;
-        private set => SetProperty(ref _usbDeviceName, value);
-    }
-
-    public int UsbPhotoCount
-    {
-        get => _usbPhotoCount;
-        private set => SetProperty(ref _usbPhotoCount, value);
-    }
-
     public string UsbStatusText
     {
         get => _usbStatusText;
         private set => SetProperty(ref _usbStatusText, value);
     }
 
-    public string? WatchFolderPath
+    public string PhoneConnectionText
     {
-        get => _watchFolderPath;
-        private set
-        {
-            if (SetProperty(ref _watchFolderPath, value))
-            {
-                OnPropertyChanged(nameof(HasWatchFolder));
-                OnPropertyChanged(nameof(WatchFolderDisplay));
-                RaiseCommands();
-            }
-        }
+        get => _phoneConnectionText;
+        private set => SetProperty(ref _phoneConnectionText, value);
     }
 
-    public bool HasWatchFolder => !string.IsNullOrWhiteSpace(WatchFolderPath);
-    public string WatchFolderDisplay => string.IsNullOrWhiteSpace(WatchFolderPath)
-        ? "None selected (optional for iCloud Photos / AirDrop folder)"
-        : WatchFolderPath;
+    public string PhoneActiveLens
+    {
+        get => _phoneActiveLens;
+        private set => SetProperty(ref _phoneActiveLens, value);
+    }
+
+    public bool IsPhoneConnected
+    {
+        get => _isPhoneConnected;
+        private set => SetProperty(ref _isPhoneConnected, value);
+    }
+
+    public bool IsPhoneAligned
+    {
+        get => _isPhoneAligned;
+        private set => SetProperty(ref _isPhoneAligned, value);
+    }
+
+    public bool AlignFrameOk
+    {
+        get => _alignFrameOk;
+        private set => SetProperty(ref _alignFrameOk, value);
+    }
+
+    public bool AlignDistanceOk
+    {
+        get => _alignDistanceOk;
+        private set => SetProperty(ref _alignDistanceOk, value);
+    }
+
+    public bool AlignLevelOk
+    {
+        get => _alignLevelOk;
+        private set => SetProperty(ref _alignLevelOk, value);
+    }
+
+    public bool AlignFocusOk
+    {
+        get => _alignFocusOk;
+        private set => SetProperty(ref _alignFocusOk, value);
+    }
+
+    public bool AlignSteadyOk
+    {
+        get => _alignSteadyOk;
+        private set => SetProperty(ref _alignSteadyOk, value);
+    }
+
+    public string AlignGuidanceText
+    {
+        get => _alignGuidanceText;
+        private set => SetProperty(ref _alignGuidanceText, value);
+    }
+
+    public BitmapImage? LivePhonePreviewBitmap
+    {
+        get => _livePhonePreviewBitmap;
+        private set => SetProperty(ref _livePhonePreviewBitmap, value);
+    }
+
+    public bool IsPhoneRecording
+    {
+        get => _isPhoneRecording;
+        private set => SetProperty(ref _isPhoneRecording, value);
+    }
+
+    public int RecordedVideosCount
+    {
+        get => _recordedVideosCount;
+        private set => SetProperty(ref _recordedVideosCount, value);
+    }
 
     public MonitorHardwareSettings OriginalHardware
     {
@@ -200,18 +345,6 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         }
     }
 
-    public bool AutoPollUsbPhotos
-    {
-        get => _autoPollUsbPhotos;
-        set => SetProperty(ref _autoPollUsbPhotos, value);
-    }
-
-    public bool AutoAdvanceAfterCapture
-    {
-        get => _autoAdvanceAfterCapture;
-        set => SetProperty(ref _autoAdvanceAfterCapture, value);
-    }
-
     public int ActiveCandidateIndex
     {
         get => _activeCandidateIndex;
@@ -222,8 +355,7 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
             {
                 OnPropertyChanged(nameof(ActiveCandidate));
                 OnPropertyChanged(nameof(ActiveDisplaySettings));
-                UpdateProgressMetrics();
-                SyncTargetWindow();
+                SyncServerAndTargetWindow();
                 RaiseCommands();
             }
         }
@@ -237,12 +369,12 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
     public DisplayFontSettings ActiveDisplaySettings =>
         ActiveCandidate?.DisplaySettings ?? DisplayFontSettings.WindowsDefault();
 
-    public bool IsSessionActive
+    public bool IsSweepRunning
     {
-        get => _isSessionActive;
+        get => _isSweepRunning;
         private set
         {
-            if (SetProperty(ref _isSessionActive, value))
+            if (SetProperty(ref _isSweepRunning, value))
             {
                 RaiseCommands();
             }
@@ -265,38 +397,6 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
     {
         get => _sweepStepSummary;
         private set => SetProperty(ref _sweepStepSummary, value);
-    }
-
-    public CapturedSampleResult? LastCapturedSample
-    {
-        get => _lastCapturedSample;
-        private set
-        {
-            if (SetProperty(ref _lastCapturedSample, value))
-            {
-                OnPropertyChanged(nameof(HasLastCapture));
-                OnPropertyChanged(nameof(LastCaptureThumbnail));
-                OnPropertyChanged(nameof(QualityFramedOk));
-                OnPropertyChanged(nameof(QualityFocusOk));
-                OnPropertyChanged(nameof(QualityShutterOk));
-                OnPropertyChanged(nameof(QualityExposureOk));
-                OnPropertyChanged(nameof(LastCaptureAllGood));
-            }
-        }
-    }
-
-    public bool HasLastCapture => LastCapturedSample is not null;
-    public BitmapSource? LastCaptureThumbnail => LastCapturedSample?.ThumbnailBitmap;
-    public bool QualityFramedOk => LastCapturedSample?.Metrics.TargetBeaconsLocked == true;
-    public bool QualityFocusOk => LastCapturedSample?.Metrics.FocusConfidence >= 0.60;
-    public bool QualityShutterOk => LastCapturedSample is not null && !LastCapturedSample.Metadata.BandingRiskWarning;
-    public bool QualityExposureOk => LastCapturedSample is not null && LastCapturedSample.Metrics.ClippedPixelFraction <= 0.20;
-    public bool LastCaptureAllGood => QualityFramedOk && QualityFocusOk && QualityShutterOk && QualityExposureOk;
-
-    public string CaptureGuidanceText
-    {
-        get => _captureGuidanceText;
-        private set => SetProperty(ref _captureGuidanceText, value);
     }
 
     public OptimizationLeaderboardEntry? BestEntry
@@ -336,19 +436,21 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
     }
 
     // Commands
+    public RelayCommand StartServerCommand { get; }
+    public RelayCommand StopServerCommand { get; }
+    public RelayCommand InstallLocalCaCommand { get; }
+    public RelayCommand RemoveLocalCaCommand { get; }
     public RelayCommand RefreshUsbStatusCommand { get; }
-    public RelayCommand ClearWatchFolderCommand { get; }
     public RelayCommand ReadHardwareCommand { get; }
     public RelayCommand ApplyHardwareCommand { get; }
     public RelayCommand RestoreOriginalHardwareCommand { get; }
     public RelayCommand OpenTargetWindowCommand { get; }
-    public RelayCommand StartGuidedSessionCommand { get; }
-    public RelayCommand CancelSessionCommand { get; }
-    public RelayCommand FinishSessionToResultsCommand { get; }
-    public RelayCommand PullLatestUsbPhotoCommand { get; }
-    public RelayCommand ImportFromUsbIphoneCommand { get; }
+    public RelayCommand RunAutoSweepCommand { get; }
+    public RelayCommand StartGuidedSweepCommand { get; }
+    public RelayCommand CancelSweepCommand { get; }
     public RelayCommand StepNextCandidateCommand { get; }
     public RelayCommand StepPrevCandidateCommand { get; }
+    public RelayCommand ImportFromUsbIphoneCommand { get; }
     public RelayCommand ClearSamplesCommand { get; }
     public RelayCommand ApplyOptimalConfigCommand { get; }
     public RelayCommand LoadOptimalIntoTunerCommand { get; }
@@ -361,28 +463,43 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         MainViewModel parent,
         IFontRegistryService registryService,
         IDdcCiMonitorService ddcService,
-        IUsbIphoneImporter? usbImporter = null)
+        IUsbIphoneImporter? usbImporter = null,
+        LocalCertificateAuthorityService? caService = null)
     {
         _parent = parent;
         _registryService = registryService;
         _ddcService = ddcService;
         _usbImporter = usbImporter ?? new UsbIphoneImporter();
+        _caService = caService ?? new LocalCertificateAuthorityService();
         _analyzer = new OpticalReadabilityAnalyzer();
         _optimizer = new CalibrationOptimizerEngine();
+        _server = new PhoneCameraServer(caService: _caService);
 
+        _server.PhotoCaptured += Server_PhotoCaptured;
+        _server.HeartbeatReceived += Server_HeartbeatReceived;
+        _server.TelemetryReceived += Server_TelemetryReceived;
+        _server.RemoteSweepRequested += Server_RemoteSweepRequested;
+        _server.VideoRecorded += Server_VideoRecorded;
+
+        StartServerCommand = new RelayCommand(() => _ = StartServerAsync(), () => !IsServerRunning);
+        StopServerCommand = new RelayCommand(() => _ = StopServerAsync(), () => IsServerRunning);
+        InstallLocalCaCommand = new RelayCommand(() => _ = InstallLocalCaAsync());
+        RemoveLocalCaCommand = new RelayCommand(() => _ = RemoveLocalCaAsync());
         RefreshUsbStatusCommand = new RelayCommand(() => _ = RefreshUsbStatusAsync());
-        ClearWatchFolderCommand = new RelayCommand(ClearWatchFolder, () => HasWatchFolder);
         ReadHardwareCommand = new RelayCommand(() => _ = ReadHardwareAsync());
         ApplyHardwareCommand = new RelayCommand(() => _ = ApplyHardwareAsync(), () => DraftHardware.IsSupported);
         RestoreOriginalHardwareCommand = new RelayCommand(() => _ = RestoreOriginalHardwareAsync(), () => OriginalHardware.IsSupported);
         OpenTargetWindowCommand = new RelayCommand(OpenOrUpdateTargetWindow);
-        StartGuidedSessionCommand = new RelayCommand(() => _ = StartGuidedSessionAsync(), () => SweepCandidates.Count > 0);
-        CancelSessionCommand = new RelayCommand(() => _ = CancelSessionAsync());
-        FinishSessionToResultsCommand = new RelayCommand(() => _ = FinishSessionToResultsAsync());
-        PullLatestUsbPhotoCommand = new RelayCommand(() => _ = PullLatestUsbPhotoAsync());
+        RunAutoSweepCommand = new RelayCommand(() => _ = RunAutoSweepAsync(), () => !IsSweepRunning && SweepCandidates.Count > 0);
+        StartGuidedSweepCommand = new RelayCommand(() =>
+        {
+            CurrentStep = WizardStep.Capture;
+            _ = RunAutoSweepAsync();
+        }, () => !IsSweepRunning && SweepCandidates.Count > 0);
+        CancelSweepCommand = new RelayCommand(CancelSweep, () => IsSweepRunning);
+        StepNextCandidateCommand = new RelayCommand(() => _ = StepCandidateAsync(1), () => !IsSweepRunning && ActiveCandidateIndex < SweepCandidates.Count - 1);
+        StepPrevCandidateCommand = new RelayCommand(() => _ = StepCandidateAsync(-1), () => !IsSweepRunning && ActiveCandidateIndex > 0);
         ImportFromUsbIphoneCommand = new RelayCommand(() => _ = ImportFromUsbIphoneAsync());
-        StepNextCandidateCommand = new RelayCommand(() => _ = StepCandidateAsync(1), () => ActiveCandidateIndex < SweepCandidates.Count - 1);
-        StepPrevCandidateCommand = new RelayCommand(() => _ = StepCandidateAsync(-1), () => ActiveCandidateIndex > 0);
         ClearSamplesCommand = new RelayCommand(ClearSamples, () => CapturedSamples.Count > 0);
         ApplyOptimalConfigCommand = new RelayCommand(() => _ = ApplyOptimalConfigAsync(), () => BestEntry is not null);
         LoadOptimalIntoTunerCommand = new RelayCommand(LoadOptimalIntoTuner, () => BestEntry is not null);
@@ -395,7 +512,49 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         RestoreOriginalFromWizardCommand = new RelayCommand(() => _ = RestoreAllOriginalAsync());
         OpenInspectFromWizardCommand = new RelayCommand(() => _parent.OpenInspectWindow());
 
+        RefreshCaTrustStatus();
         RebuildSweepCandidates();
+    }
+
+    public void RefreshCaTrustStatus()
+    {
+        bool trusted = _caService.IsCaTrustedInWindowsStore();
+        IsWindowsCaTrusted = trusted;
+        CaTrustStatusText = trusted
+            ? "Windows Local CA Trusted (CNG Non-Exportable · Restricted to LAN/USB Subnets Only)"
+            : "Local CA Not Yet in Windows Root Store — click 'Install Local CA (Windows)' to trust local HTTPS";
+    }
+
+    public async Task InstallLocalCaAsync()
+    {
+        bool ok = _caService.InstallCaIntoWindowsStore(out string msg);
+        RefreshCaTrustStatus();
+        SweepStatusText = msg;
+
+        if (ok && IsServerRunning)
+        {
+            await StopServerAsync();
+            await StartServerAsync();
+        }
+    }
+
+    public async Task RemoveLocalCaAsync()
+    {
+        if (IsServerRunning)
+        {
+            await StopServerAsync();
+        }
+
+        _caService.UninstallCaAndDestroyKeys(out string msg);
+        RefreshCaTrustStatus();
+        SweepStatusText = msg;
+    }
+
+    public async Task RefreshUsbStatusAsync()
+    {
+        UsbIphoneStatus status = await _usbImporter.ProbeStatusAsync();
+        IsUsbUnlocked = status.IsUnlocked;
+        UsbStatusText = status.StatusMessage;
     }
 
     public async Task OnMonitorChangedAsync()
@@ -405,28 +564,35 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         RebuildSweepCandidates();
     }
 
-    public async Task RefreshUsbStatusAsync()
+    public async Task StartServerAsync()
     {
-        UsbIphoneStatus status = await _usbImporter.ProbeStatusAsync();
-        IsUsbConnected = status.IsConnected;
-        IsUsbUnlocked = status.IsUnlocked;
-        UsbDeviceName = status.DeviceName;
-        UsbPhotoCount = status.PhotoCount;
-        UsbStatusText = status.StatusMessage;
+        if (IsServerRunning) return;
+        try
+        {
+            await _server.StartAsync();
+            IsServerRunning = true;
+            HttpUrl = _server.PreferredHttpUrl;
+            HttpsUrl = _server.PreferredHttpsUrl;
+            RefreshQrCode();
+            SyncServerAndTargetWindow();
+            RefreshCaTrustStatus();
+            SweepStatusText = $"Ready — scan QR code on your iPhone ({ActiveQrUrl}).";
+        }
+        catch (Exception ex)
+        {
+            SweepStatusText = $"Could not start iPhone server: {ex.Message}";
+        }
     }
 
-    public void SetWatchFolder(string folderPath)
+    public async Task StopServerAsync()
     {
-        if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath)) return;
-        WatchFolderPath = folderPath;
-        _seenWatchFolderFiles = EnumerateFolderImages(folderPath);
-        SweepStatusText = $"Watching folder '{Path.GetFileName(folderPath)}' for new iPhone photos.";
-    }
-
-    public void ClearWatchFolder()
-    {
-        WatchFolderPath = null;
-        _seenWatchFolderFiles.Clear();
+        await _server.DisposeAsync();
+        IsServerRunning = false;
+        IsPhoneConnected = false;
+        HttpUrl = "Stopped";
+        HttpsUrl = "Stopped";
+        QrCodeBitmap = null;
+        PhoneConnectionText = "Server stopped";
     }
 
     public async Task ReadHardwareAsync()
@@ -498,8 +664,7 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         ActiveCandidateIndex = 0;
         OnPropertyChanged(nameof(ActiveCandidate));
         OnPropertyChanged(nameof(ActiveDisplaySettings));
-        UpdateProgressMetrics();
-        SyncTargetWindow();
+        SyncServerAndTargetWindow();
         RaiseCommands();
     }
 
@@ -522,119 +687,162 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         }
     }
 
-    public async Task StartGuidedSessionAsync()
-    {
-        if (SweepCandidates.Count == 0 || _parent.SelectedMonitor is null) return;
-
-        StopPollingLoop();
-        SavePreSessionState();
-
-        await RefreshUsbStatusAsync();
-        if (IsUsbUnlocked)
-        {
-            _seenUsbPhotoKeys = await _usbImporter.SnapshotExistingPhotoKeysAsync();
-            _hasUsbBaseline = true;
-        }
-        else
-        {
-            _seenUsbPhotoKeys.Clear();
-            _hasUsbBaseline = false;
-        }
-
-        if (!string.IsNullOrWhiteSpace(WatchFolderPath) && Directory.Exists(WatchFolderPath))
-        {
-            _seenWatchFolderFiles = EnumerateFolderImages(WatchFolderPath);
-        }
-
-        IsSessionActive = true;
-        ActiveCandidateIndex = 0;
-        CurrentStep = WizardStep.Capture;
-        await ApplyActiveCandidateLiveAsync();
-
-        CaptureGuidanceText = IsUsbUnlocked
-            ? "Snap photo #1 on your iPhone Camera app — OledLens will pull & score it over USB automatically."
-            : "Unlock your USB iPhone (or snap photos & click 'Pull Latest' / 'Import Photo for This Config').";
-
-        StartPollingLoop();
-    }
-
-    public async Task CancelSessionAsync()
-    {
-        StopPollingLoop();
-        IsSessionActive = false;
-        await RestorePreSessionStateAsync();
-        CurrentStep = WizardStep.Align;
-        SweepStatusText = "Session cancelled — restored pre-session Windows & Monitor settings.";
-    }
-
-    public async Task FinishSessionToResultsAsync()
-    {
-        StopPollingLoop();
-        IsSessionActive = false;
-        await RestorePreSessionStateAsync();
-        CurrentStep = WizardStep.Results;
-    }
-
     public async Task StepCandidateAsync(int delta)
     {
         if (SweepCandidates.Count == 0) return;
         ActiveCandidateIndex = Math.Clamp(ActiveCandidateIndex + delta, 0, SweepCandidates.Count - 1);
-        await ApplyActiveCandidateLiveAsync();
+        CalibrationCandidateConfig? cand = ActiveCandidate;
+        if (cand is null) return;
+
+        if (_parent.SelectedMonitor is not null)
+        {
+            _registryService.ApplyDisplaySettings(_parent.SelectedMonitor.DisplayKey, cand.DisplaySettings);
+            _registryService.ApplyGlobalSmoothing(cand.GlobalSettings);
+        }
+        if (cand.HardwareSettings is { IsSupported: true } hw && _parent.SelectedMonitor is not null)
+        {
+            DraftHardware.CopyFrom(hw);
+            await _ddcService.ApplyHardwareSettingsAsync(_parent.SelectedMonitor.DisplayKey, hw);
+        }
+
+        SweepStatusText = $"Showing [{ActiveCandidateIndex + 1}/{SweepCandidates.Count}]: {cand.Name}. Tap Photo or Record on your iPhone.";
     }
 
-    public async Task PullLatestUsbPhotoAsync()
+    public async Task RunAutoSweepAsync()
     {
-        await _captureLock.WaitAsync();
+        if (IsSweepRunning || SweepCandidates.Count == 0 || _parent.SelectedMonitor is null) return;
+        if (!IsServerRunning)
+        {
+            await StartServerAsync();
+        }
+
+        CurrentStep = WizardStep.Capture;
+        MonitorInfoModel monitor = _parent.SelectedMonitor;
+        DisplayFontSettings savedOs = monitor.AppliedSettings.Clone();
+        GlobalFontSmoothingSettings savedGlobal = _parent.GlobalAppliedSettings.Clone();
+        MonitorHardwareSettings savedHw = OriginalHardware.Clone();
+
+        _sweepCts = new CancellationTokenSource();
+        CancellationToken ct = _sweepCts.Token;
+        IsSweepRunning = true;
+        SweepProgressPercent = 0;
+
         try
         {
-            await RefreshUsbStatusAsync();
-            if (!IsUsbUnlocked)
+            int capturedDuringSweep = 0;
+
+            for (int i = 0; i < SweepCandidates.Count; i++)
             {
-                SweepStatusText = UsbStatusText;
-                CaptureGuidanceText = UsbStatusText;
-                return;
+                ct.ThrowIfCancellationRequested();
+                ActiveCandidateIndex = i;
+                CalibrationCandidateConfig cand = SweepCandidates[i];
+                SweepStepSummary = $"Config {i + 1} of {SweepCandidates.Count}";
+                SweepProgressPercent = (i * 100.0) / SweepCandidates.Count;
+
+                if (IsPhoneConnected && !IsPhoneAligned)
+                {
+                    SweepStatusText = $"[{i + 1}/{SweepCandidates.Count}] Hold iPhone steady on the 4 markers until green...";
+                    for (int waitMs = 0; waitMs < 4000 && !IsPhoneAligned; waitMs += 200)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await Task.Delay(200, ct);
+                    }
+                }
+
+                SweepStatusText = $"[{i + 1}/{SweepCandidates.Count}] Testing {cand.Name}...";
+                _server.UpdateActiveTarget(
+                    cand.Id,
+                    cand.Name,
+                    $"Capturing {i + 1}/{SweepCandidates.Count}",
+                    activeStep: 3,
+                    progressText: $"{i + 1} of {SweepCandidates.Count}");
+
+                _registryService.ApplyDisplaySettings(monitor.DisplayKey, cand.DisplaySettings);
+                _registryService.ApplyGlobalSmoothing(cand.GlobalSettings);
+
+                if (IncludeHardwareInSweep && cand.HardwareSettings is { IsSupported: true } hw)
+                {
+                    DraftHardware.CopyFrom(hw);
+                    await _ddcService.ApplyHardwareSettingsAsync(monitor.DisplayKey, hw, ct);
+                }
+
+                _targetWindow?.UpdateTargetConfig(cand, monitor);
+
+                await Task.Delay(1050, ct);
+
+                long triggerId = _server.QueueRemoteCaptureTrigger(cand.Id, cand.Name);
+                _awaitingTriggerId = triggerId;
+                _awaitingCaptureTcs = new TaskCompletionSource<PhoneCaptureReceivedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                SweepStatusText = $"[{i + 1}/{SweepCandidates.Count}] Capturing from iPhone: {cand.Name}...";
+
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(14));
+                try
+                {
+                    await _awaitingCaptureTcs.Task.WaitAsync(timeoutCts.Token);
+                    capturedDuringSweep++;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    SweepStatusText = $"[{i + 1}/{SweepCandidates.Count}] Timed out waiting for iPhone frame.";
+                }
             }
 
-            IReadOnlyList<string> paths = _hasUsbBaseline
-                ? await _usbImporter.ImportNewPhotosAsync(_seenUsbPhotoKeys)
-                : await _usbImporter.ImportRecentPhotosAsync(maxCount: 1);
+            SweepProgressPercent = 100;
 
-            if (paths.Count == 0 && _hasUsbBaseline)
+            if (BestEntry is not null && capturedDuringSweep > 0)
             {
-                SweepStatusText = "No brand-new DCIM photos since last check — snap a photo on your iPhone first.";
-                return;
+                SweepStatusText = $"Sweep complete! Best score: {BestEntry.Config.Name} ({BestEntry.OverallFormatted}/100).";
+                CurrentStep = WizardStep.Results;
             }
-
-            if (!_hasUsbBaseline)
+            else
             {
-                _seenUsbPhotoKeys = await _usbImporter.SnapshotExistingPhotoKeysAsync();
-                _hasUsbBaseline = true;
+                SweepStatusText = "Sweep finished without captures — make sure the iPhone Camera HUD is open on HTTPS, then try again.";
             }
-
-            await ScoreAndMaybeAdvanceAsync(paths, "USB iPhone Camera");
         }
-        catch (Exception ex)
+        catch (OperationCanceledException)
         {
-            SweepStatusText = $"USB iPhone pull: {ex.Message}";
+            SweepStatusText = "Sweep cancelled.";
         }
         finally
         {
-            _captureLock.Release();
+            _awaitingCaptureTcs = null;
+            _awaitingTriggerId = null;
+            _server.ClearPendingTriggers();
+            _server.UpdateActiveTarget("idle", "Sweep Complete", "Idle", activeStep: (int)CurrentStep + 1);
+
+            _registryService.ApplyDisplaySettings(monitor.DisplayKey, savedOs);
+            _registryService.ApplyGlobalSmoothing(savedGlobal);
+            if (savedHw.IsSupported)
+            {
+                DraftHardware.CopyFrom(savedHw);
+                await _ddcService.ApplyHardwareSettingsAsync(monitor.DisplayKey, savedHw);
+            }
+
+            IsSweepRunning = false;
+            _sweepCts.Dispose();
+            _sweepCts = null;
         }
+    }
+
+    public void CancelSweep()
+    {
+        _sweepCts?.Cancel();
     }
 
     public async Task ImportFromUsbIphoneAsync()
     {
         try
         {
-            SweepStatusText = "Scanning USB iPhone DCIM folder...";
+            SweepStatusText = "Scanning USB iPhone photos...";
             IReadOnlyList<string> paths = await _usbImporter.ImportRecentPhotosAsync(maxCount: 8);
             if (paths.Count == 0)
             {
-                SweepStatusText = "No photos found in iPhone DCIM.";
+                SweepStatusText = "No photos found on iPhone.";
                 return;
             }
-            await AnalyzeAndAddFilesAsync(paths, "USB DCIM");
+            await AnalyzeAndAddFilesAsync(paths, "USB iPhone");
             if (Leaderboard.Count > 0) CurrentStep = WizardStep.Results;
         }
         catch (Exception ex)
@@ -649,28 +857,60 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         if (Leaderboard.Count > 0) CurrentStep = WizardStep.Results;
     }
 
-    public async Task ImportPhotoForCurrentConfigAsync(IEnumerable<string> paths)
+    private async Task AnalyzeAndAddFilesAsync(IEnumerable<string> paths, string sourceLabel, string? forcedConfigId = null, string? liveLensHint = null)
     {
-        await _captureLock.WaitAsync();
-        try
+        int added = 0;
+        foreach (string path in paths)
         {
-            await ScoreAndMaybeAdvanceAsync(paths.ToList(), "Local Photo");
+            if (!File.Exists(path)) continue;
+            try
+            {
+                var (metrics, metadata, thumb) = await Task.Run(() => _analyzer.AnalyzeFile(path, sourceLabel, liveLensHint));
+                CalibrationCandidateConfig config = ResolveCandidateConfig(forcedConfigId);
+
+                var sample = new CapturedSampleResult
+                {
+                    CandidateConfig = config,
+                    ImagePath = path,
+                    Metadata = metadata,
+                    Metrics = metrics,
+                    ThumbnailBitmap = thumb,
+                    CapturedLocalTime = DateTime.Now
+                };
+
+                CapturedSamples.Insert(0, sample);
+                if (BaselineSample is null || config.Id.Contains("baseline", StringComparison.OrdinalIgnoreCase))
+                {
+                    BaselineSample ??= sample;
+                    if (config.Id.Contains("baseline", StringComparison.OrdinalIgnoreCase))
+                    {
+                        BaselineSample = sample;
+                    }
+                }
+                added++;
+            }
+            catch (Exception ex)
+            {
+                SweepStatusText = $"Failed to analyze {Path.GetFileName(path)}: {ex.Message}";
+            }
         }
-        finally
+
+        if (added > 0)
         {
-            _captureLock.Release();
+            RecomputeLeaderboard();
+            SweepStatusText = $"Scored {CapturedSamples.Count} capture(s) · Best: {BestEntry?.Config.Name} ({BestEntry?.OverallFormatted}/100)";
         }
+        RaiseCommands();
     }
 
     public void ClearSamples()
     {
         CapturedSamples.Clear();
         Leaderboard.Clear();
-        LastCapturedSample = null;
         BestEntry = null;
         SelectedComparisonEntry = null;
         BaselineSample = null;
-        CaptureGuidanceText = "Snap a photo on your iPhone Camera app (1× or 0.5× Macro). OledLens pulls it over USB and scores it automatically.";
+        RecordedVideosCount = 0;
         RecommendationSummary = "Capture at least 2 configurations to calculate the best human-eye settings.";
         RaiseCommands();
     }
@@ -678,9 +918,6 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
     public async Task ApplyOptimalConfigAsync()
     {
         if (BestEntry is null || _parent.SelectedMonitor is null) return;
-
-        StopPollingLoop();
-        IsSessionActive = false;
 
         CalibrationCandidateConfig winner = BestEntry.Config;
         _parent.SelectedMonitor.DraftSettings.CopyFrom(winner.DisplaySettings);
@@ -707,265 +944,6 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         _parent.GlobalDraftSettings.CopyFrom(BestEntry.Config.GlobalSettings);
         _parent.SelectedMonitor.NotifyDraftComparisonChanged();
         _parent.OpenAdvancedTuner();
-    }
-
-    private async Task ApplyActiveCandidateLiveAsync()
-    {
-        CalibrationCandidateConfig? cand = ActiveCandidate;
-        MonitorInfoModel? mon = _parent.SelectedMonitor;
-        if (cand is null || mon is null) return;
-
-        _registryService.ApplyDisplaySettings(mon.DisplayKey, cand.DisplaySettings);
-        _registryService.ApplyGlobalSmoothing(cand.GlobalSettings);
-        if (IncludeHardwareInSweep && cand.HardwareSettings is { IsSupported: true } hw)
-        {
-            DraftHardware.CopyFrom(hw);
-            await _ddcService.ApplyHardwareSettingsAsync(mon.DisplayKey, hw);
-        }
-
-        _targetWindow?.UpdateTargetConfig(cand, mon);
-        UpdateProgressMetrics();
-        SweepStatusText = $"Active [{ActiveCandidateIndex + 1}/{SweepCandidates.Count}]: {cand.Name}. Snap iPhone photo now.";
-    }
-
-    private async Task ScoreAndMaybeAdvanceAsync(IReadOnlyList<string> paths, string sourceLabel)
-    {
-        if (paths.Count == 0) return;
-
-        string? configId = ActiveCandidate?.Id;
-        int added = await AnalyzeAndAddFilesAsync(paths, sourceLabel, forcedConfigId: configId);
-        if (added <= 0) return;
-
-        UpdateLastCaptureGuidance();
-
-        if (!AutoAdvanceAfterCapture || SweepCandidates.Count <= 1) return;
-
-        if (ActiveCandidateIndex < SweepCandidates.Count - 1)
-        {
-            ActiveCandidateIndex++;
-            await ApplyActiveCandidateLiveAsync();
-        }
-        else if (IsSessionActive)
-        {
-            SweepProgressPercent = 100;
-            StopPollingLoop();
-            IsSessionActive = false;
-            await RestorePreSessionStateAsync();
-            SweepStatusText = $"All {SweepCandidates.Count} configs captured! Winner: {BestEntry?.Config.Name} ({BestEntry?.OverallFormatted}/100).";
-            CurrentStep = WizardStep.Results;
-        }
-    }
-
-    private void UpdateLastCaptureGuidance()
-    {
-        CapturedSampleResult? latest = LastCapturedSample;
-        if (latest is null) return;
-
-        var issues = new List<string>();
-        if (!latest.Metrics.TargetBeaconsLocked)
-            issues.Add("Include all 4 colored corner squares inside photo");
-        if (latest.Metrics.FocusConfidence < 0.60)
-            issues.Add("Tap text on iPhone screen to lock sharp focus");
-        if (latest.Metadata.BandingRiskWarning)
-            issues.Add("Fast shutter detected — tap to expose text slightly brighter to reduce OLED scanlines");
-        if (latest.Metrics.ClippedPixelFraction > 0.20)
-            issues.Add("Highlights clipped — lower OLED brightness or iPhone exposure slider");
-
-        CaptureGuidanceText = issues.Count == 0
-            ? $"✓ Clean capture scored {latest.ScoreFormatted}/100 ({latest.Metadata.LensCategory})"
-            : string.Join(" · ", issues);
-    }
-
-    private void StartPollingLoop()
-    {
-        StopPollingLoop();
-        _pollCts = new CancellationTokenSource();
-        CancellationToken ct = _pollCts.Token;
-
-        _ = Task.Run(async () =>
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(2500, ct).ConfigureAwait(false);
-                    if (ct.IsCancellationRequested || !AutoPollUsbPhotos || !IsSessionActive || CurrentStep != WizardStep.Capture)
-                    {
-                        continue;
-                    }
-
-                    if (!await _captureLock.WaitAsync(0, ct).ConfigureAwait(false))
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        var foundPaths = new List<(string Path, string Source)>();
-
-                        // 1. Check optional Watch Folder
-                        if (!string.IsNullOrWhiteSpace(WatchFolderPath) && Directory.Exists(WatchFolderPath))
-                        {
-                            foreach (string f in EnumerateFolderImages(WatchFolderPath))
-                            {
-                                if (_seenWatchFolderFiles.Add(f))
-                                {
-                                    foundPaths.Add((f, "Watch Folder"));
-                                }
-                            }
-                        }
-
-                        // 2. Check USB iPhone DCIM
-                        UsbIphoneStatus usbStatus = await _usbImporter.ProbeStatusAsync().ConfigureAwait(false);
-                        await InvokeOnUiAsync(() =>
-                        {
-                            IsUsbConnected = usbStatus.IsConnected;
-                            IsUsbUnlocked = usbStatus.IsUnlocked;
-                            UsbDeviceName = usbStatus.DeviceName;
-                            UsbPhotoCount = usbStatus.PhotoCount;
-                            UsbStatusText = usbStatus.StatusMessage;
-                        }).ConfigureAwait(false);
-
-                        if (usbStatus.IsUnlocked)
-                        {
-                            if (!_hasUsbBaseline)
-                            {
-                                _seenUsbPhotoKeys = await _usbImporter.SnapshotExistingPhotoKeysAsync().ConfigureAwait(false);
-                                _hasUsbBaseline = true;
-                            }
-                            else
-                            {
-                                IReadOnlyList<string> newUsb = await _usbImporter.ImportNewPhotosAsync(_seenUsbPhotoKeys).ConfigureAwait(false);
-                                foreach (string p in newUsb)
-                                {
-                                    foundPaths.Add((p, "USB iPhone Camera"));
-                                }
-                            }
-                        }
-
-                        if (foundPaths.Count > 0)
-                        {
-                            var paths = foundPaths.Select(x => x.Path).ToList();
-                            string label = foundPaths[0].Source;
-                            await InvokeOnUiAsync(() => ScoreAndMaybeAdvanceAsync(paths, label)).ConfigureAwait(false);
-                        }
-                    }
-                    finally
-                    {
-                        _captureLock.Release();
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch
-                {
-                    // Ignore transient WPD/USB polling errors while user is shooting.
-                }
-            }
-        }, ct);
-    }
-
-    private void StopPollingLoop()
-    {
-        if (_pollCts is not null)
-        {
-            _pollCts.Cancel();
-            _pollCts.Dispose();
-            _pollCts = null;
-        }
-    }
-
-    private static Task InvokeOnUiAsync(Func<Task> action)
-    {
-        var dispatcher = Application.Current?.Dispatcher;
-        return dispatcher is not null ? dispatcher.InvokeAsync(action).Task.Unwrap() : action();
-    }
-
-    private static Task InvokeOnUiAsync(Action action)
-    {
-        var dispatcher = Application.Current?.Dispatcher;
-        return dispatcher is not null ? dispatcher.InvokeAsync(action).Task : Task.Run(action);
-    }
-
-    private void SavePreSessionState()
-    {
-        MonitorInfoModel? mon = _parent.SelectedMonitor;
-        if (mon is null) return;
-        _savedOsSettings = mon.AppliedSettings.Clone();
-        _savedGlobalSettings = _parent.GlobalAppliedSettings.Clone();
-        _savedHardwareSettings = OriginalHardware.Clone();
-    }
-
-    private async Task RestorePreSessionStateAsync()
-    {
-        MonitorInfoModel? mon = _parent.SelectedMonitor;
-        if (mon is not null && _savedOsSettings is not null)
-        {
-            _registryService.ApplyDisplaySettings(mon.DisplayKey, _savedOsSettings);
-        }
-        if (_savedGlobalSettings is not null)
-        {
-            _registryService.ApplyGlobalSmoothing(_savedGlobalSettings);
-        }
-        if (mon is not null && _savedHardwareSettings is { IsSupported: true })
-        {
-            DraftHardware.CopyFrom(_savedHardwareSettings);
-            await _ddcService.ApplyHardwareSettingsAsync(mon.DisplayKey, _savedHardwareSettings);
-        }
-        _savedOsSettings = null;
-        _savedGlobalSettings = null;
-        _savedHardwareSettings = null;
-    }
-
-    private async Task<int> AnalyzeAndAddFilesAsync(IEnumerable<string> paths, string sourceLabel, string? forcedConfigId = null)
-    {
-        int added = 0;
-        foreach (string path in paths)
-        {
-            if (!File.Exists(path)) continue;
-            try
-            {
-                var (metrics, metadata, thumb) = await Task.Run(() => _analyzer.AnalyzeFile(path, sourceLabel));
-                CalibrationCandidateConfig config = ResolveCandidateConfig(forcedConfigId);
-
-                var sample = new CapturedSampleResult
-                {
-                    CandidateConfig = config,
-                    ImagePath = path,
-                    Metadata = metadata,
-                    Metrics = metrics,
-                    ThumbnailBitmap = thumb,
-                    CapturedLocalTime = DateTime.Now
-                };
-
-                CapturedSamples.Insert(0, sample);
-                LastCapturedSample = sample;
-
-                if (BaselineSample is null || config.Id.Contains("baseline", StringComparison.OrdinalIgnoreCase))
-                {
-                    BaselineSample ??= sample;
-                    if (config.Id.Contains("baseline", StringComparison.OrdinalIgnoreCase))
-                    {
-                        BaselineSample = sample;
-                    }
-                }
-                added++;
-            }
-            catch (Exception ex)
-            {
-                SweepStatusText = $"Failed to analyze {Path.GetFileName(path)}: {ex.Message}";
-            }
-        }
-
-        if (added > 0)
-        {
-            RecomputeLeaderboard();
-            SweepStatusText = $"Scored {CapturedSamples.Count} capture(s) · Best: {BestEntry?.Config.Name} ({BestEntry?.OverallFormatted}/100)";
-        }
-        RaiseCommands();
-        return added;
     }
 
     private void RecomputeLeaderboard()
@@ -1014,56 +992,139 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         };
     }
 
-    private void UpdateProgressMetrics()
+    private void Server_PhotoCaptured(object? sender, PhoneCaptureReceivedEventArgs e)
     {
-        if (SweepCandidates.Count == 0)
+        Application.Current?.Dispatcher.InvokeAsync(async () =>
         {
-            SweepStepSummary = "Ready";
-            SweepProgressPercent = 0;
-            return;
-        }
-        SweepStepSummary = $"Config {ActiveCandidateIndex + 1} of {SweepCandidates.Count}";
-        SweepProgressPercent = ((ActiveCandidateIndex + 1) * 100.0) / SweepCandidates.Count;
-    }
+            await AnalyzeAndAddFilesAsync([e.FilePath], e.CaptureMode, e.ConfigId, e.LensLabel);
 
-    private void SyncTargetWindow()
-    {
-        if (ActiveCandidate is not null)
-        {
-            _targetWindow?.UpdateTargetConfig(ActiveCandidate, _parent.SelectedMonitor);
-        }
-    }
-
-    private static HashSet<string> EnumerateFolderImages(string folderPath)
-    {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(folderPath))
+            if (_awaitingCaptureTcs is not null &&
+                (!e.TriggerId.HasValue || !_awaitingTriggerId.HasValue || e.TriggerId == _awaitingTriggerId))
             {
-                if (ImageExtensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase))
+                _awaitingCaptureTcs.TrySetResult(e);
+            }
+        });
+    }
+
+    private void Server_HeartbeatReceived(object? sender, PhoneHeartbeatEventArgs e)
+    {
+        Application.Current?.Dispatcher.InvokeAsync(() =>
+        {
+            PhoneConnectionText = $"Connected: {e.DeviceName} ({e.Mode})";
+            PhoneActiveLens = e.ActiveLens;
+        });
+    }
+
+    private void Server_TelemetryReceived(object? sender, PhoneAlignmentTelemetry t)
+    {
+        Application.Current?.Dispatcher.InvokeAsync(() =>
+        {
+            IsPhoneConnected = true;
+            IsPhoneAligned = t.IsAligned;
+            AlignFrameOk = t.FrameOk;
+            AlignDistanceOk = t.DistanceOk;
+            AlignLevelOk = t.LevelOk;
+            AlignFocusOk = t.FocusOk;
+            AlignSteadyOk = t.SteadyOk;
+            AlignGuidanceText = t.GuidanceText;
+            PhoneActiveLens = t.ActiveLens;
+            IsPhoneRecording = t.IsRecording;
+
+            if (!string.IsNullOrEmpty(t.PreviewJpegBase64))
+            {
+                try
                 {
-                    set.Add(file);
+                    byte[] bytes = Convert.FromBase64String(t.PreviewJpegBase64);
+                    using var ms = new MemoryStream(bytes);
+                    var bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = ms;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    LivePhonePreviewBitmap = bmp;
+                }
+                catch
+                {
+                    // Ignore malformed preview frame.
                 }
             }
-        }
-        catch
+
+            if (CurrentStep == WizardStep.Connect)
+            {
+                CurrentStep = WizardStep.Align;
+            }
+        });
+    }
+
+    private void Server_RemoteSweepRequested(object? sender, string lens)
+    {
+        Application.Current?.Dispatcher.InvokeAsync(() =>
         {
-            // Ignore transient folder enumeration errors.
+            PhoneActiveLens = lens;
+            if (!IsSweepRunning)
+            {
+                CurrentStep = WizardStep.Capture;
+                _ = RunAutoSweepAsync();
+            }
+        });
+    }
+
+    private void Server_VideoRecorded(object? sender, PhoneVideoRecordedEventArgs e)
+    {
+        Application.Current?.Dispatcher.InvokeAsync(() =>
+        {
+            RecordedVideosCount++;
+            SweepStatusText = $"Saved iPhone recording ({Path.GetFileName(e.FilePath)}) + analyzed video keyframes.";
+            if (Leaderboard.Count > 0 && !IsSweepRunning)
+            {
+                CurrentStep = WizardStep.Results;
+            }
+        });
+    }
+
+    private void SyncServerAndTargetWindow()
+    {
+        CalibrationCandidateConfig? cand = ActiveCandidate;
+        if (cand is not null)
+        {
+            _server.UpdateActiveTarget(
+                cand.Id,
+                cand.Name,
+                IsSweepRunning ? "Running" : CurrentStep.ToString(),
+                activeStep: (int)CurrentStep + 1,
+                progressText: IsSweepRunning ? $"{ActiveCandidateIndex + 1} of {SweepCandidates.Count}" : string.Empty,
+                latestScoreText: BestEntry is not null ? $"{BestEntry.OverallFormatted}/100" : string.Empty);
+
+            _targetWindow?.UpdateTargetConfig(cand, _parent.SelectedMonitor);
         }
-        return set;
+    }
+
+    private void RefreshQrCode()
+    {
+        if (!IsServerRunning)
+        {
+            QrCodeBitmap = null;
+            return;
+        }
+
+        string url = ActiveQrUrl;
+        QrCodeBitmap = PhoneCameraServer.GenerateQrCode(url);
+        OnPropertyChanged(nameof(ActiveQrUrl));
     }
 
     private void RaiseCommands()
     {
+        StartServerCommand.RaiseCanExecuteChanged();
+        StopServerCommand.RaiseCanExecuteChanged();
+        InstallLocalCaCommand.RaiseCanExecuteChanged();
+        RemoveLocalCaCommand.RaiseCanExecuteChanged();
         RefreshUsbStatusCommand.RaiseCanExecuteChanged();
-        ClearWatchFolderCommand.RaiseCanExecuteChanged();
         ApplyHardwareCommand.RaiseCanExecuteChanged();
         RestoreOriginalHardwareCommand.RaiseCanExecuteChanged();
-        StartGuidedSessionCommand.RaiseCanExecuteChanged();
-        CancelSessionCommand.RaiseCanExecuteChanged();
-        FinishSessionToResultsCommand.RaiseCanExecuteChanged();
-        PullLatestUsbPhotoCommand.RaiseCanExecuteChanged();
+        RunAutoSweepCommand.RaiseCanExecuteChanged();
+        StartGuidedSweepCommand.RaiseCanExecuteChanged();
+        CancelSweepCommand.RaiseCanExecuteChanged();
         StepNextCandidateCommand.RaiseCanExecuteChanged();
         StepPrevCandidateCommand.RaiseCanExecuteChanged();
         ClearSamplesCommand.RaiseCanExecuteChanged();
@@ -1071,10 +1132,25 @@ public sealed class CameraOptimizerViewModel : ObservableObject, IDisposable
         LoadOptimalIntoTunerCommand.RaiseCanExecuteChanged();
     }
 
+    public async ValueTask DisposeAsync()
+    {
+        _sweepCts?.Cancel();
+        _targetWindow?.Close();
+        await _server.DisposeAsync();
+        if (AutoRemoveCaOnExit)
+        {
+            _caService.UninstallCaAndDestroyKeys(out _);
+        }
+    }
+
     public void Dispose()
     {
-        StopPollingLoop();
-        _captureLock.Dispose();
+        _sweepCts?.Cancel();
         _targetWindow?.Close();
+        _server.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        if (AutoRemoveCaOnExit)
+        {
+            _caService.UninstallCaAndDestroyKeys(out _);
+        }
     }
 }

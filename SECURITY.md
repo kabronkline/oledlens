@@ -1,10 +1,13 @@
 # Security & Release Verification
 
-## Offline & Privacy Guarantees
+## Local HTTPS CA Security Architecture
 
-- **Zero Network Servers**: OledLens runs 100% locally on your Windows 11 PC. It opens no listening TCP/HTTP/HTTPS ports and requires no firewall exceptions.
-- **Direct USB WPD / File Import Only**: iPhone photos are read directly from `This PC\Apple iPhone\Internal Storage\DCIM` via Windows Shell WPD or from a user-selected local folder—nothing is ever uploaded to any server.
-- **Reversible Registry & DDC/CI Snapshots**: On first launch, OledLens saves your original per-display DirectWrite settings and global GDI smoothing state under `%LocalAppData%\OledLens\backups\original-snapshot.json` and supports true restore-by-deletion for clean defaults.
+When calibrating with the live iPhone Camera HUD over local Wi-Fi or USB IP, OledLens creates a per-machine Local Root CA engineered to prevent key theft or certificate misuse:
+
+- **Non-Exportable Windows CNG Keys (`CngExportPolicies.None`)**: Generated inside Microsoft Software Key Storage Provider (DPAPI user-scoped). Private keys never touch disk as `.pfx` / `.pem` and raise `CryptographicException` on export attempts.
+- **Critical X.509 Name Constraints (`OID 2.5.29.30`, `critical: true`)**: Cryptographically permits **only** `localhost`, `.local`, and private IPv4 subnets (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`) with `PathLengthConstraint = 0` and `ServerAuth` EKU only.
+- **Short-Lived Leaf Certificates (7 days)**: Public IPs discovered on any interface are explicitly stripped before leaf signing.
+- **Full Cleanup Inside Wizard & Uninstaller**: Step 5 of the Guided Wizard, the optional **Auto-remove on exit** toggle, and the NSIS Uninstaller (`--uninstall-ca`) remove the CA from `StoreName.Root` and permanently delete both CNG keys.
 
 ## Release Authenticity & Code Signing
 

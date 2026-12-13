@@ -35,42 +35,86 @@
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
 
-                    <!-- USB iPhone & Local Capture Card (Zero TLS / Zero Network) -->
+                    <!-- iPhone HTTPS Companion, Local CA & USB Import Card -->
                     <Border Grid.Column="0" Style="{StaticResource CardStyle}" Padding="14">
-                        <StackPanel>
-                            <Grid Margin="0,0,0,6">
-                                <TextBlock Text="USB iPhone &amp; Local Photo Import" FontSize="14.5" FontWeight="SemiBold" />
-                                <Button Content="Refresh USB"
-                                        Command="{Binding RefreshUsbStatusCommand}"
-                                        HorizontalAlignment="Right"
-                                        Padding="8,3" FontSize="11" />
-                            </Grid>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
 
-                            <Border Padding="9,6" CornerRadius="6" Margin="0,0,0,10" Background="#172230" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
-                                <TextBlock Text="{Binding UsbStatusText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" />
+                            <StackPanel Margin="0,0,14,0">
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                    <TextBlock Text="iPhone Camera Companion &amp; Local CA" FontSize="14.5" FontWeight="SemiBold" />
+                                    <Border Margin="10,0,0,0" Padding="6,2" CornerRadius="4" Background="#173245"
+                                            Visibility="{Binding IsServerRunning, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="SERVER LIVE" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" />
+                                    </Border>
+                                </StackPanel>
+
+                                <TextBlock Text="{Binding CaTrustStatusText}" FontSize="11.5" Foreground="{StaticResource WarningBrush}" Margin="0,0,0,2" />
+                                <TextBlock Text="{Binding PhoneConnectionText}" FontSize="11.5" Foreground="{StaticResource SuccessBrush}" />
+                                <TextBlock Text="{Binding PhoneActiveLens, StringFormat='Active Lens: {0}'}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,8" />
+
+                                <WrapPanel Margin="0,0,0,8">
+                                    <Button Style="{StaticResource PrimaryButtonStyle}"
+                                            Content="Start iPhone Server"
+                                            Command="{Binding StartServerCommand}"
+                                            Padding="10,5" FontSize="11.5" Margin="0,0,6,4" />
+                                    <Button Content="Stop"
+                                            Command="{Binding StopServerCommand}"
+                                            Padding="9,5" FontSize="11.5" Margin="0,0,6,4" />
+                                    <Button Content="Install CA"
+                                            Command="{Binding InstallLocalCaCommand}"
+                                            Padding="9,5" FontSize="11.5" Margin="0,0,6,4" />
+                                    <Button Style="{StaticResource DangerButtonStyle}"
+                                            Content="Remove CA &amp; Keys"
+                                            Command="{Binding RemoveLocalCaCommand}"
+                                            Padding="9,5" FontSize="11.5" Margin="0,0,0,4" />
+                                </WrapPanel>
+
+                                <CheckBox Content="Show 1-Time iPhone CA Profile QR (HTTP)"
+                                          IsChecked="{Binding ShowCaProfileQr, Mode=TwoWay}"
+                                          FontSize="11.5"
+                                          Margin="0,0,0,6" />
+
+                                <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,8">
+                                    <Run Text="QR URL: " />
+                                    <Run Text="{Binding ActiveQrUrl, Mode=OneWay}" Foreground="{StaticResource TextPrimaryBrush}" />
+                                </TextBlock>
+
+                                <WrapPanel>
+                                    <Button Content="Pull Recent Photos from USB iPhone"
+                                            Command="{Binding ImportFromUsbIphoneCommand}"
+                                            Padding="10,6" FontSize="11.5" Margin="0,0,6,4" />
+                                    <Button Content="Browse Local Photos..."
+                                            Click="BrowsePhotos_Click"
+                                            Padding="10,6" FontSize="11.5" Margin="0,0,6,4" />
+                                </WrapPanel>
+                            </StackPanel>
+
+                            <Border Grid.Column="1"
+                                    Width="148"
+                                    Height="148"
+                                    CornerRadius="8"
+                                    Background="#FFFFFF"
+                                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    Padding="6"
+                                    VerticalAlignment="Center">
+                                <Grid>
+                                    <Image Source="{Binding QrCodeBitmap}" Stretch="Uniform" />
+                                    <TextBlock Text="Start Server&#x0a;to show QR"
+                                               Foreground="#333333"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               TextAlignment="Center"
+                                               HorizontalAlignment="Center"
+                                               VerticalAlignment="Center"
+                                               Visibility="{Binding IsServerRunning, Converter={StaticResource InvertedBoolToVis}}" />
+                                </Grid>
                             </Border>
-
-                            <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,10">
-                                <Run Text="Watch Folder: " />
-                                <Run Text="{Binding WatchFolderDisplay, Mode=OneWay}" Foreground="{StaticResource TextPrimaryBrush}" />
-                            </TextBlock>
-
-                            <WrapPanel>
-                                <Button Style="{StaticResource PrimaryButtonStyle}"
-                                        Content="Pull Recent USB Photos (DCIM)"
-                                        Command="{Binding ImportFromUsbIphoneCommand}"
-                                        Padding="11,6" FontSize="11.5" Margin="0,0,6,4" />
-                                <Button Content="Choose Watch Folder..."
-                                        Click="SelectWatchFolder_Click"
-                                        Padding="10,6" FontSize="11.5" Margin="0,0,6,4" />
-                                <Button Content="Browse Local Photos..."
-                                        Click="BrowsePhotos_Click"
-                                        Padding="10,6" FontSize="11.5" Margin="0,0,6,4" />
-                                <Button Content="Clear Folder"
-                                        Command="{Binding ClearWatchFolderCommand}"
-                                        Padding="9,6" FontSize="11.5" Margin="0,0,0,4" />
-                            </WrapPanel>
-                        </StackPanel>
+                        </Grid>
                     </Border>
 
                     <!-- Monitor DDC/CI Hardware Card -->
@@ -143,11 +187,11 @@
                                         Command="{Binding OpenTargetWindowCommand}"
                                         Padding="10,6" FontSize="12" Margin="0,0,6,0" />
                                 <Button Style="{StaticResource PrimaryButtonStyle}"
-                                        Content="Start Guided Session"
-                                        Command="{Binding StartGuidedSessionCommand}"
+                                        Content="Run Auto-Sweep"
+                                        Command="{Binding RunAutoSweepCommand}"
                                         Padding="12,6" FontSize="12" Margin="0,0,6,0" />
-                                <Button Content="Cancel &amp; Restore"
-                                        Command="{Binding CancelSessionCommand}"
+                                <Button Content="Cancel"
+                                        Command="{Binding CancelSweepCommand}"
                                         Padding="10,6" FontSize="12" />
                             </WrapPanel>
 

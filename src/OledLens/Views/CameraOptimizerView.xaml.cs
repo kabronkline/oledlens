@@ -28,19 +28,4 @@ public partial class CameraOptimizerView : UserControl
             await vm.ImportLocalFilesAsync(dialog.FileNames);
         }
     }
-
-    private void SelectWatchFolder_Click(object sender, RoutedEventArgs e)
-    {
-        if (DataContext is not CameraOptimizerViewModel vm) return;
-
-        var dialog = new OpenFolderDialog
-        {
-            Title = "Choose Auto-Import Folder for iPhone Photos"
-        };
-
-        if (dialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(dialog.FolderName))
-        {
-            vm.SetWatchFolder(dialog.FolderName);
-        }
-    }
 }

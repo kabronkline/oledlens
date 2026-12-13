@@ -1,18 +1,20 @@
 # OledLens
 
-**OledLens** is a native Windows 11 WPF + DirectWrite utility that uses photos from your iPhone Camera (pulled directly over USB DCIM or from a watched/local folder) to objectively calibrate OLED text clarity, chromatic subpixel fringing, halo/ringing freedom, and monitor DDC/CI sharpness.
+**OledLens** is a native Windows 11 WPF + DirectWrite utility that turns your iPhone into an optical calibration instrument to optimize OLED text clarity, chromatic subpixel fringing, halo/ringing freedom, and monitor DDC/CI sharpness.
 
 ---
 
-## Why USB + Native iPhone Camera (Zero TLS Prompts)
+## Trusted Local HTTPS Architecture (Non-Exportable Windows CNG CA)
 
-Opening a browser camera viewfinder on an iPhone against a local PC IP requires trusting self-signed HTTPS certificates (`"This Connection Is Not Private"`). **OledLens eliminates any local web server or TLS certificate completely:**
+OledLens streams a guided fullscreen Camera HUD (`1×`, `0.5× Macro`, `Telephoto`) directly from a local Kestrel HTTPS server with **5 live green/red alignment indicators** (`Frame`, `Distance`, `Level`, `Focus`, `Steady`) and automated config sweeps — without leaving an insecure or abuse-prone certificate behind:
 
-1. Plug your iPhone into your Windows 11 PC over USB, unlock it, and tap **Trust This Computer** if prompted.
-2. Open the built-in **iPhone Camera** app (1× Main or 0.5× Macro lens) and shoot the 1:1 DirectWrite optical target with 4 corner alignment markers (`Green TL`, `Cyan TR`, `Magenta BL`, `Yellow BR`).
-3. OledLens detects your unlocked iPhone via Windows Portable Devices (`This PC\Apple iPhone\Internal Storage\DCIM`), automatically pulls newly snapped full-resolution photos (preserving full EXIF shutter speed, ISO, focal length, and lens identity), scores each Windows + DDC/CI configuration, and recommends the highest human-eye readability preset.
-
-No local network listeners, no firewall prompts, no browser TLS warnings, and zero cloud uploads.
+1. **Windows CNG Hardware-Hardened Private Key**: Both the Local CA and short-lived (7-day) leaf TLS keys are generated in `MicrosoftSoftwareKeyStorageProvider` with **`CngExportPolicies.None`** (DPAPI user-scoped, non-exportable — the private key cannot be extracted as a `.pfx` or copied off your machine).
+2. **Critical X.509 Name Constraints**: The CA is cryptographically constrained by `OID 2.5.29.30 (critical)` strictly to `localhost`, `.local`, and private LAN/USB subnets (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`). Any leaf cert for a public domain or IP is rejected by Windows CryptoAPI and Apple `SecTrust`.
+3. **Guided Install & Uninstall Lifecycle**:
+   - **Installer (`OledLens-Setup`)**: Optional checked component installs the public Local CA into `CurrentUser\Root` (`--install-ca`).
+   - **Wizard Step 1 & Step 5**: Install or remove the Local CA + destroy CNG keys in one click, or enable **Auto-remove Local CA whenever OledLens closes**.
+   - **Uninstaller**: Prompts with a checked checkbox to remove the CA and destroy its Windows CNG private keys (`--uninstall-ca`).
+4. **Zero-Network USB Option**: You can also import photos directly over USB from modern iOS `Internal Storage\YYYYMM_*` folders or `DCIM` with one click.
 
 ---
 
@@ -20,7 +22,7 @@ No local network listeners, no firewall prompts, no browser TLS warnings, and ze
 
 1. Go to the [Releases](https://github.com/kabronkline/oledlens/releases) page.
 2. Download either:
-   - **`OledLens-Setup-<version>-win-x64.exe`** — Standard Windows installer (user-level, no admin required, Start Menu + Desktop shortcuts + Uninstaller).
+   - **`OledLens-Setup-<version>-win-x64.exe`** — Standard Windows installer (user-level, Start Menu + Desktop shortcuts, installs & uninstalls Local CA cleanly).
    - **`OledLens-Portable-<version>-win-x64.exe`** — Self-contained standalone executable; run directly with no installation.
 3. Verify the Authenticode signature (see [SECURITY.md](SECURITY.md)):
    ```powershell
@@ -31,11 +33,10 @@ No local network listeners, no firewall prompts, no browser TLS warnings, and ze
 
 ## Features
 
-- **5-Step Guided iPhone Calibration Wizard**: Connect USB iPhone → Prepare Target (`F11` Fullscreen Blackout available) → Shoot & Auto-Pull (`Framed`, `Focus`, `Shutter`, `Exposure` photo checks) → Ranked Comparison Leaderboard → Safe One-Click Apply & Restore.
-- **Per-Monitor DirectWrite & Global GDI Control**: Tunes `Avalon.Graphics\<DISPLAY#>` (`GammaLevel`, `PixelStructure`, `ClearTypeLevel`, `EnhancedContrastLevel`, `GrayscaleEnhancedContrastLevel`, `TextContrastLevel`) and global ClearType/Standard smoothing (`SystemParametersInfo`), with full `HKLM` fallback awareness and true restore-by-deletion.
-- **EDID OLED & Signal Path Inspection**: Reads physical raw DPI/PPD, RGB vs. YCbCr chroma subsampling, HDR SDR-white-level, CTA-861 OLED metadata signatures, and supports 2026 RGB-Stripe WOLED / QD-OLED V-Stripe layouts.
-- **Real OS Rendering Inspector (`--inspect`)**: Inspects real OS typography across native WPF, DirectWrite, multi-font Win32 GDI (`Segoe UI`, `Tahoma`, `Verdana`, `Arial`, `Consolas`), and Chromium/Skia via WebView2.
-- **Automatic First-Launch Snapshot & Manual Backups**: Captures original Windows settings before touching any key and migrates any legacy `%LocalAppData%\WinOledType\backups` snapshots automatically to `%LocalAppData%\OledLens\backups`.
+- **5-Step Guided iPhone Calibration Wizard**: Connect & Trust Local CA → Line Up (`F11` Fullscreen Blackout available) → Guided Auto-Sweep (`Framed`, `Distance`, `Level`, `Focus`, `Steady`) → Ranked Side-by-Side Results → Apply & Remove Local CA.
+- **Per-Monitor DirectWrite & Global GDI Control**: Tunes `Avalon.Graphics\<DISPLAY#>` and global ClearType/Standard smoothing (`SystemParametersInfo`) with `HKLM` fallback detection and true restore-by-deletion.
+- **EDID OLED & Signal Path Inspection**: Detects raw DPI/PPD, RGB vs. YCbCr chroma subsampling, HDR SDR-white-level, CTA-861 OLED metadata signatures, and 2026 RGB-Stripe WOLED / QD-OLED V-Stripe layouts.
+- **Real OS Rendering Inspector (`--inspect`)**: Side-by-side WPF, DirectWrite, multi-font Win32 GDI, and Chromium/Skia (WebView2) verification.
 
 ---
 
