@@ -17,6 +17,7 @@
     <Authors>Kabron Kline</Authors>
     <Description>OledLens — Optical iPhone-Guided OLED Text &amp; Display Calibrator for Windows 11</Description>
     <Copyright>Copyright © Kabron Kline</Copyright>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
   </PropertyGroup>
 
   <ItemGroup>

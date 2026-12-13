@@ -20,7 +20,8 @@ public interface IUsbIphoneImporter
 
 /// <summary>
 /// Imports recent and newly captured photos directly from a USB-connected iPhone via Windows Shell WPD
-/// (This PC\Apple iPhone\Internal Storage\DCIM) without requiring iTunes, browsers, or TLS certificates.
+/// (supporting both modern iOS Internal Storage\YYYYMM_* folders and legacy Internal Storage\DCIM\*)
+/// without requiring iTunes, browsers, or TLS certificates.
 /// </summary>
 public sealed class UsbIphoneImporter : IUsbIphoneImporter
 {
@@ -38,7 +39,7 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
     public Task<HashSet<string>> SnapshotExistingPhotoKeysAsync() =>
         RunOnStaAsync(() =>
         {
-            var items = EnumerateDcimPhotosOnStaThread(throwIfUnavailable: false, out _);
+            var items = EnumerateRecentPhotoFoldersOnStaThread(maxRecentFolders: 2, throwIfUnavailable: false);
             var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in items)
             {
@@ -55,7 +56,7 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
 
         return RunOnStaAsync(() =>
         {
-            var items = EnumerateDcimPhotosOnStaThread(throwIfUnavailable: true, out _);
+            var items = EnumerateRecentPhotoFoldersOnStaThread(maxRecentFolders: 2, throwIfUnavailable: true);
             if (items.Count == 0)
             {
                 return (IReadOnlyList<string>)[];
@@ -80,7 +81,7 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
 
         return RunOnStaAsync(() =>
         {
-            var items = EnumerateDcimPhotosOnStaThread(throwIfUnavailable: true, out _);
+            var items = EnumerateRecentPhotoFoldersOnStaThread(maxRecentFolders: 2, throwIfUnavailable: true);
             if (items.Count == 0)
             {
                 return (IReadOnlyList<string>)[];
@@ -105,6 +106,66 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
             }
         }
         return unseen;
+    }
+
+    /// <summary>
+    /// Natural case-insensitive comparer so iOS folders (201211_a vs 202612_a) and filenames
+    /// (IMG_999.JPG vs IMG_7448.HEIC) always sort in chronological ascending order.
+    /// </summary>
+    internal static int ComparePhotoNames(string? a, string? b)
+    {
+        if (ReferenceEquals(a, b)) return 0;
+        if (a is null) return -1;
+        if (b is null) return 1;
+
+        int ia = 0, ib = 0;
+        while (ia < a.Length && ib < b.Length)
+        {
+            char ca = a[ia];
+            char cb = b[ib];
+
+            if (char.IsDigit(ca) && char.IsDigit(cb))
+            {
+                int startA = ia;
+                while (ia < a.Length && char.IsDigit(a[ia])) ia++;
+                int startB = ib;
+                while (ib < b.Length && char.IsDigit(b[ib])) ib++;
+
+                ReadOnlySpan<char> spanA = a.AsSpan(startA, ia - startA).TrimStart('0');
+                ReadOnlySpan<char> spanB = b.AsSpan(startB, ib - startB).TrimStart('0');
+
+                if (spanA.Length != spanB.Length)
+                {
+                    return spanA.Length.CompareTo(spanB.Length);
+                }
+
+                int numCmp = spanA.CompareTo(spanB, StringComparison.Ordinal);
+                if (numCmp != 0)
+                {
+                    return numCmp;
+                }
+
+                // If numeric values are equal, tie-break by digit length (e.g. "01" vs "1")
+                int rawLenCmp = (ia - startA).CompareTo(ib - startB);
+                if (rawLenCmp != 0)
+                {
+                    return rawLenCmp;
+                }
+            }
+            else
+            {
+                char uA = char.ToUpperInvariant(ca);
+                char uB = char.ToUpperInvariant(cb);
+                if (uA != uB)
+                {
+                    return uA.CompareTo(uB);
+                }
+                ia++;
+                ib++;
+            }
+        }
+
+        return a.Length.CompareTo(b.Length);
     }
 
     private static Task<T> RunOnStaAsync<T>(Func<T> func)
@@ -157,31 +218,53 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
                     $"{deviceName} connected — unlock iPhone & tap 'Trust This Computer'.");
             }
 
-            dynamic? dcim = FindChildByNameContains(internalStorage.GetFolder, "DCIM");
-            if (dcim is null)
-            {
-                return new UsbIphoneStatus(true, false, deviceName, 0,
-                    $"{deviceName} connected — DCIM folder not readable yet. Unlock screen & tap Refresh.");
-            }
+            dynamic photoRoot = ResolvePhotoRoot(internalStorage);
+            var subFolders = new List<(string Name, dynamic FolderItem)>();
+            int directImageCount = 0;
 
-            int photoCount = 0;
-            foreach (dynamic subFolder in dcim.GetFolder.Items())
+            foreach (dynamic entry in photoRoot.Items())
             {
-                if (!subFolder.IsFolder) continue;
-                foreach (dynamic fileItem in subFolder.GetFolder.Items())
+                if (entry.IsFolder)
                 {
-                    if (fileItem.IsFolder) continue;
-                    string name = fileItem.Name ?? string.Empty;
-                    string ext = Path.GetExtension(name);
+                    subFolders.Add(((string?)(entry.Name) ?? string.Empty, entry));
+                }
+                else
+                {
+                    string ext = Path.GetExtension((string?)(entry.Name) ?? string.Empty);
                     if (ImageExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
                     {
-                        photoCount++;
+                        directImageCount++;
                     }
                 }
             }
 
-            return new UsbIphoneStatus(true, true, deviceName, photoCount,
-                $"{deviceName} connected & unlocked ({photoCount} photo(s) in DCIM) — Zero browser/TLS needed");
+            if (subFolders.Count == 0 && directImageCount == 0)
+            {
+                return new UsbIphoneStatus(true, false, deviceName, 0,
+                    $"{deviceName} connected — unlock iPhone & tap 'Trust This Computer'.");
+            }
+
+            if (subFolders.Count == 0)
+            {
+                return new UsbIphoneStatus(true, true, deviceName, directImageCount,
+                    $"{deviceName} connected & ready ({directImageCount} photo(s) found) — Zero browser/TLS needed");
+            }
+
+            subFolders.Sort((a, b) => ComparePhotoNames(a.Name, b.Name));
+            var newest = subFolders[^1];
+            int recentCount = 0;
+            foreach (dynamic fileItem in newest.FolderItem.GetFolder.Items())
+            {
+                if (fileItem.IsFolder) continue;
+                string ext = Path.GetExtension((string?)(fileItem.Name) ?? string.Empty);
+                if (ImageExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
+                {
+                    recentCount++;
+                }
+            }
+
+            return new UsbIphoneStatus(true, true, deviceName, recentCount,
+                $"{deviceName} connected & ready ({subFolders.Count} folder(s) · {recentCount} photo(s) in {newest.Name}) — Zero browser/TLS needed");
         }
         catch (Exception ex)
         {
@@ -189,11 +272,17 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
         }
     }
 
-    private static List<(string Key, string Name, dynamic Item)> EnumerateDcimPhotosOnStaThread(
-        bool throwIfUnavailable,
-        out string deviceName)
+    private static dynamic ResolvePhotoRoot(dynamic internalStorage)
     {
-        deviceName = string.Empty;
+        dynamic rootFolder = internalStorage.GetFolder;
+        dynamic? dcim = FindChildByNameContains(rootFolder, "DCIM");
+        return dcim is not null ? dcim.GetFolder : rootFolder;
+    }
+
+    private static List<(string Key, string Name, dynamic Item)> EnumerateRecentPhotoFoldersOnStaThread(
+        int maxRecentFolders,
+        bool throwIfUnavailable)
+    {
         Type? shellType = Type.GetTypeFromProgID("Shell.Application");
         if (shellType is null)
         {
@@ -215,8 +304,6 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
             return [];
         }
 
-        deviceName = (string?)(iphoneItem.Name) ?? "Apple iPhone";
-
         dynamic? internalStorage = FindChildByNameContains(iphoneItem.GetFolder, "Internal Storage");
         if (internalStorage is null)
         {
@@ -225,32 +312,53 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
             return [];
         }
 
-        dynamic? dcim = FindChildByNameContains(internalStorage.GetFolder, "DCIM");
-        if (dcim is null)
-        {
-            if (throwIfUnavailable)
-                throw new InvalidOperationException("DCIM folder not found on iPhone.");
-            return [];
-        }
+        dynamic photoRoot = ResolvePhotoRoot(internalStorage);
+        var subFolders = new List<(string Name, dynamic FolderItem)>();
+        var collected = new List<(string FolderName, string FileName, dynamic Item)>();
 
-        var folderItems = new List<(string Key, string Name, dynamic Item)>();
-        foreach (dynamic subFolder in dcim.GetFolder.Items())
+        foreach (dynamic entry in photoRoot.Items())
         {
-            if (!subFolder.IsFolder) continue;
-            string subName = (string?)(subFolder.Name) ?? "DCIM";
-            foreach (dynamic fileItem in subFolder.GetFolder.Items())
+            if (entry.IsFolder)
             {
-                if (fileItem.IsFolder) continue;
-                string name = fileItem.Name ?? string.Empty;
+                subFolders.Add(((string?)(entry.Name) ?? "ROOT", entry));
+            }
+            else
+            {
+                string name = (string?)(entry.Name) ?? string.Empty;
                 string ext = Path.GetExtension(name);
                 if (ImageExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
                 {
-                    folderItems.Add(($"{subName}/{name}", name, fileItem));
+                    collected.Add(("ROOT", name, entry));
                 }
             }
         }
 
-        return folderItems;
+        subFolders.Sort((a, b) => ComparePhotoNames(a.Name, b.Name));
+        var targetFolders = subFolders.TakeLast(Math.Max(1, maxRecentFolders)).ToList();
+
+        foreach (var (folderName, subFolder) in targetFolders)
+        {
+            foreach (dynamic fileItem in subFolder.GetFolder.Items())
+            {
+                if (fileItem.IsFolder) continue;
+                string name = (string?)(fileItem.Name) ?? string.Empty;
+                string ext = Path.GetExtension(name);
+                if (ImageExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
+                {
+                    collected.Add((folderName, name, fileItem));
+                }
+            }
+        }
+
+        collected.Sort((a, b) =>
+        {
+            int fCmp = ComparePhotoNames(a.FolderName, b.FolderName);
+            return fCmp != 0 ? fCmp : ComparePhotoNames(a.FileName, b.FileName);
+        });
+
+        return collected
+            .Select(x => ($"{x.FolderName}/{x.FileName}", x.FileName, x.Item))
+            .ToList();
     }
 
     private static IReadOnlyList<string> CopyItemsToDestination(
@@ -261,34 +369,48 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
         Type? shellType = Type.GetTypeFromProgID("Shell.Application");
         if (shellType is null) return [];
         dynamic shell = Activator.CreateInstance(shellType)!;
-        dynamic destFolder = shell.NameSpace(destinationDir);
         var copiedPaths = new List<string>();
 
         foreach (var (key, name, item) in items)
         {
-            string targetFile = Path.Combine(destinationDir, name);
-            if (!File.Exists(targetFile))
-            {
-                // 0x10 = FOF_NOCONFIRMATION, 0x04 = FOF_SILENT
-                destFolder.CopyHere(item, 0x14);
-                WaitForFileReady(targetFile);
-            }
+            // Stage each WPD copy in a unique temp subfolder because iOS "Automatic" transfer
+            // mode may transcode IMG_7448.HEIC into IMG_7448.JPG on disk.
+            string stageDir = Path.Combine(destinationDir, $".stage-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(stageDir);
 
-            if (File.Exists(targetFile))
+            try
             {
-                // Keep a session-unique copy when called from new-photo polling so same-name retakes stay distinct
-                if (seenKeysToUpdate is not null)
+                dynamic stageFolder = shell.NameSpace(stageDir);
+                // 0x10 = FOF_NOCONFIRMATION, 0x04 = FOF_SILENT
+                stageFolder.CopyHere(item, 0x14);
+
+                string? landedPath = WaitForStagedFileReady(stageDir);
+                if (landedPath is null) continue;
+
+                string landedName = Path.GetFileName(landedPath);
+                string ext = Path.GetExtension(landedName);
+                string stem = Path.GetFileNameWithoutExtension(landedName);
+
+                string finalPath = seenKeysToUpdate is not null || File.Exists(Path.Combine(destinationDir, landedName))
+                    ? Path.Combine(destinationDir, $"{stem}-{DateTime.UtcNow:HHmmss-fff}{ext}")
+                    : Path.Combine(destinationDir, landedName);
+
+                File.Move(landedPath, finalPath, overwrite: false);
+                copiedPaths.Add(finalPath);
+                seenKeysToUpdate?.Add(key);
+            }
+            finally
+            {
+                try
                 {
-                    string ext = Path.GetExtension(name);
-                    string stem = Path.GetFileNameWithoutExtension(name);
-                    string stamped = Path.Combine(destinationDir, $"{stem}-{DateTime.UtcNow:HHmmss-fff}{ext}");
-                    File.Copy(targetFile, stamped, overwrite: false);
-                    copiedPaths.Add(stamped);
-                    seenKeysToUpdate.Add(key);
+                    if (Directory.Exists(stageDir))
+                    {
+                        Directory.Delete(stageDir, recursive: true);
+                    }
                 }
-                else
+                catch
                 {
-                    copiedPaths.Add(targetFile);
+                    // Ignore transient cleanup failure.
                 }
             }
         }
@@ -317,23 +439,26 @@ public sealed class UsbIphoneImporter : IUsbIphoneImporter
         return null;
     }
 
-    private static void WaitForFileReady(string path)
+    private static string? WaitForStagedFileReady(string stageDir)
     {
-        for (int i = 0; i < 40; i++)
+        for (int i = 0; i < 60; i++)
         {
-            if (File.Exists(path))
+            string[] files = Directory.GetFiles(stageDir);
+            if (files.Length > 0)
             {
+                string candidate = files[0];
                 try
                 {
-                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
-                    if (fs.Length > 0) return;
+                    using var fs = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.None);
+                    if (fs.Length > 0) return candidate;
                 }
                 catch
                 {
-                    // Still copying.
+                    // Still transferring over WPD.
                 }
             }
             Thread.Sleep(150);
         }
+        return null;
     }
 }

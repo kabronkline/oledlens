@@ -23,10 +23,20 @@ public sealed class OpticalReadabilityAnalyzer
         }
 
         using FileStream fs = new(imagePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        BitmapDecoder decoder = BitmapDecoder.Create(
-            fs,
-            BitmapCreateOptions.PreservePixelFormat,
-            BitmapCacheOption.OnLoad);
+        BitmapDecoder decoder;
+        try
+        {
+            decoder = BitmapDecoder.Create(
+                fs,
+                BitmapCreateOptions.PreservePixelFormat,
+                BitmapCacheOption.OnLoad);
+        }
+        catch (Exception ex) when (Path.GetExtension(imagePath).Equals(".heic", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                "Could not decode HEIC image. Ensure Windows HEIF Image Extensions from Microsoft Store is installed, or set iPhone Camera > Formats to Most Compatible (JPEG).",
+                ex);
+        }
 
         BitmapFrame frame = decoder.Frames[0];
         CaptureMetadata metadata = ExtractMetadata(frame, sourceLabel, liveLensHint);
