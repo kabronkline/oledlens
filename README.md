@@ -4,13 +4,13 @@
 
 ---
 
-## Plain-HTTP Native Camera Companion (Zero Certificates / Zero Prompts)
+## Live Alignment Grid Architecture (Ephemeral Cloudflare HTTPS Tunnel)
 
-OledLens runs a lightweight local **plain-HTTP** companion server (`http://<lan-or-usb-ip>:8088/`) alongside direct USB WPD DCIM import so there are **no TLS certificates, no Local CAs, and zero browser certificate prompts** on either iPhone or Windows:
+To run the live in-app Safari Camera HUD (`getUserMedia` + real-time `<canvas>` corner alignment overlay + 5 live green/red indicators for **Frame**, **Distance**, **Level**, **Focus**, **Steady**) **with zero TLS certificate prompts and zero CA/profile installs**, OledLens uses an ephemeral **Cloudflare Quick Tunnel**:
 
-1. **QR Pairing in Safari**: Scan the Step 1 QR code with your iPhone Camera app to open the OledLens mobile page cleanly in Safari.
-2. **Native iPhone Camera Picker (`capture="environment"`)**: Tapping **Take Photo of Target** opens your iPhone's native camera (`0.5× Macro`, `1× Main`, `Telephoto`) at full resolution with EXIF metadata preserved and uploads directly over local HTTP (`POST /api/upload`).
-3. **Live Quality Checks & Auto-Advance**: Each photo is checked immediately for **Framed** (4 colored corner markers locked), **Focus**, **Shutter** (OLED PWM/refresh banding), and **Exposure**, returning instant Green/Red pills to both your iPhone and PC. When locked, the PC automatically steps to the next OS + DDC/CI candidate.
+1. **Zero-Config Publicly Trusted HTTPS**: On startup, OledLens launches a pinned official `cloudflared` (`2026.12.0`, SHA-256 verified) subprocess pointed at a **loopback-only** (`127.0.0.1`) Kestrel origin, producing a temporary `https://<random>.trycloudflare.com` endpoint trusted natively by iOS Safari.
+2. **Per-Session 256-Bit Token Pairing**: Each QR code embeds `?t=<256-bit random token>`. Unauthorized requests receive `403 Forbidden`; valid QR opens establish an `HttpOnly; Strict` session cookie plus header verification (`X-OledLens-Token`).
+3. **Ephemeral Lifetime**: Closing OledLens shuts down both `cloudflared` (enforced by a Windows Job Object kill-on-close handle) and the loopback origin, destroying the temporary tunnel immediately.
 4. **Zero-Network USB Option**: You can also import photos directly over USB from modern iOS `Internal Storage\YYYYMM_*` folders or `DCIM` with one click.
 
 ---
@@ -30,10 +30,10 @@ OledLens runs a lightweight local **plain-HTTP** companion server (`http://<lan-
 
 ## Features
 
-- **5-Step Guided iPhone Calibration Wizard**: Connect via HTTP QR → Prepare Target (`F11` Fullscreen Blackout available) → Guided Auto-Advance Capture (`Framed`, `Focus`, `Shutter`, `Exposure`) → Ranked Side-by-Side Results → Apply Winning Config.
+- **5-Step Guided iPhone Calibration Wizard**: Connect via HTTPS QR → Line Up (`F11` Fullscreen Blackout available) → Live Viewfinder Auto-Sweep (`Frame`, `Distance`, `Level`, `Focus`, `Steady`) → Ranked Side-by-Side Results → Apply Winning Config.
 - **Per-Monitor DirectWrite & Global GDI Control**: Tunes `Avalon.Graphics\<DISPLAY#>` and global ClearType/Standard smoothing (`SystemParametersInfo`) with `HKLM` fallback detection and true restore-by-deletion.
 - **EDID OLED & Signal Path Inspection**: Detects raw DPI/PPD, RGB vs. YCbCr chroma subsampling, HDR SDR-white-level, CTA-861 OLED metadata signatures, and 2026 RGB-Stripe WOLED / QD-OLED V-Stripe layouts.
-- **Real OS Rendering Inspector (`--inspect`)**: Opt-in side-by-side WPF, DirectWrite, multi-font Win32 GDI, and Chromium/Skia (WebView2) verification.
+- **Real OS Rendering Inspector (`--inspect`)**: Side-by-side WPF, DirectWrite, multi-font Win32 GDI, and Chromium/Skia (WebView2) verification.
 
 ---
 

@@ -1,12 +1,13 @@
 # Security & Release Verification
 
-## Plain-HTTP Companion Design (No Certificate Installation)
+## Ephemeral Cloudflare HTTPS Tunnel Security Architecture
 
-OledLens communicates with your iPhone strictly over plain local HTTP (`http://<lan-or-usb-ip>:8088/`) or direct USB WPD transfer (`Internal Storage\YYYYMM_*` / `DCIM`):
+To give iPhone Safari a real, browser-trusted HTTPS `Secure Context` for live camera alignment **without installing any Root CAs or profiles on Windows or iOS**, OledLens isolates and authenticates the tunnel strictly:
 
-- **Zero Certificate Trust Changes**: OledLens never generates, installs, or modifies root CAs or TLS trust stores on either Windows or iOS.
-- **Local Capture Storage**: Uploaded calibration photos and focus-sweep videos are stored locally under `%LocalAppData%\OledLens\captures` and analyzed entirely offline on your PC.
-- **No Unsolicited Registry Changes**: Calibration sweeps restore your pre-session DirectWrite, GDI, and monitor DDC/CI settings if cancelled or when switching back.
+- **Pinned Binary + SHA-256 Verification**: OledLens downloads the official `cloudflared` release (`2026.12.0`) into `%LocalAppData%\OledLens\tools\` and verifies its exact SHA-256 digest (`d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba`) before launching it. Mismatched downloads are aborted and deleted.
+- **Loopback-Only Origin**: Kestrel listens strictly on `127.0.0.1` (not LAN `0.0.0.0`), so no un-tunneled LAN device can reach it directly.
+- **256-Bit Per-Session Pairing Token**: Every session generates a fresh 32-byte cryptographically random token (`RandomNumberGenerator.GetBytes(32)`) checked via constant-time comparison (`CryptographicOperations.FixedTimeEquals`) from the QR URL query (`?t=...`), `HttpOnly; SameSite=Strict; Secure` cookie, and `X-OledLens-Token` header. Random tunnel probes receive `403 Forbidden`.
+- **Automatic Child Process Cleanup**: `cloudflared` is attached to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), tearing down the tunnel immediately when OledLens exits or terminates.
 
 ## Release Authenticity & Code Signing
 

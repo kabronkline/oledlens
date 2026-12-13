@@ -2,7 +2,9 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
+using OledLens.Models;
 using OledLens.Services;
 using Xunit;
 
@@ -29,123 +31,133 @@ public class PhoneCameraServerTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task StartAsync_ServesPlainHttpCompanionAndNativeCameraInput()
+    public async Task HealthEndpoint_AllowsProbeAndUnauthenticatedRoutesReturnForbidden()
     {
-        string url = await _server.StartAsync(0);
-        Assert.StartsWith("http://", url);
+        await _server.StartAsync(0);
         Assert.True(_server.IsRunning);
-        Assert.True(_server.HttpPort > 0);
+        Assert.Equal(64, _server.SessionToken.Length);
 
-        using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_server.HttpPort}/") };
-        string html = await client.GetStringAsync("/");
+        using var client = new HttpClient { BaseAddress = new Uri(_server.LocalLoopbackUrl) };
 
-        Assert.Contains("capture=\"environment\"", html);
-        Assert.Contains("/api/upload", html);
-        Assert.Contains("Zero TLS", html);
+        using var health = await client.GetAsync("/api/health");
+        Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+
+        using var unauthRoot = await client.GetAsync("/");
+        Assert.Equal(HttpStatusCode.Forbidden, unauthRoot.StatusCode);
+
+        using var unauthPending = await client.GetAsync("/api/pending-command");
+        Assert.Equal(HttpStatusCode.Forbidden, unauthPending.StatusCode);
+
+        using var wrongToken = await client.GetAsync("/?t=deadbeef");
+        Assert.Equal(HttpStatusCode.Forbidden, wrongToken.StatusCode);
     }
 
     [Fact]
-    public async Task StatusAndHeartbeatEndpoints_ReflectTargetStateAndConnection()
+    public async Task PairedRootUrl_ServesLiveAlignmentGridHudAndSetsCookie()
     {
         await _server.StartAsync(0);
-        _server.CurrentTargetLabel = "ClearType RGB · Gamma 1.4";
-        _server.CurrentCandidateIndex = 2;
-        _server.TotalCandidates = 6;
 
-        using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_server.HttpPort}/") };
+        using var handler = new HttpClientHandler { UseCookies = true };
+        using var client = new HttpClient(handler) { BaseAddress = new Uri(_server.LocalLoopbackUrl) };
 
-        using var hbResp = await client.PostAsync("/api/heartbeat", content: null);
-        Assert.Equal(HttpStatusCode.OK, hbResp.StatusCode);
-        Assert.True(_server.IsPhoneConnected);
-
-        string statusJson = await client.GetStringAsync("/api/status");
-        using var doc = JsonDocument.Parse(statusJson);
-        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
-        Assert.Equal("ClearType RGB · Gamma 1.4", doc.RootElement.GetProperty("targetLabel").GetString());
-        Assert.Equal(2, doc.RootElement.GetProperty("candidateIndex").GetInt32());
-        Assert.Equal(6, doc.RootElement.GetProperty("totalCandidates").GetInt32());
-        Assert.True(doc.RootElement.GetProperty("phoneConnected").GetBoolean());
-    }
-
-    [Fact]
-    public async Task UploadPhotoEndpoint_SavesFileAndReturnsFeedbackJson()
-    {
-        await _server.StartAsync(0);
-        string? capturedPath = null;
-        string? capturedLens = null;
-
-        _server.OnPhotoCapturedAsync = (path, label, lens) =>
-        {
-            capturedPath = path;
-            capturedLens = lens;
-            return Task.FromResult(new PhoneUploadFeedback(
-                Accepted: true,
-                Message: "Scored 91.5/100 — Locked!",
-                OverallScore: 91.5,
-                FringingScore: 94.0,
-                AcutanceScore: 89.0,
-                FramedOk: true,
-                FocusOk: true,
-                ShutterOk: true,
-                ExposureOk: true,
-                AllGood: true,
-                ActiveLabel: "Next Config",
-                CapturedCount: 1,
-                TotalCandidates: 4));
-        };
-
-        using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_server.HttpPort}/") };
-        using var form = new MultipartFormDataContent();
-        byte[] fakeJpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03, 0xFF, 0xD9];
-        var fileContent = new ByteArrayContent(fakeJpg);
-        fileContent.Headers.ContentType = MediaTypeHeaderValue.Parse("image/jpeg");
-        form.Add(fileContent, "file", "IMG_1001.jpg");
-        form.Add(new StringContent("0.5x Macro"), "lens");
-
-        using var resp = await client.PostAsync("/api/upload", form);
+        using var resp = await client.GetAsync($"/?t={_server.SessionToken}");
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
 
-        string body = await resp.Content.ReadAsStringAsync();
-        using var doc = JsonDocument.Parse(body);
-        Assert.True(doc.RootElement.GetProperty("accepted").GetBoolean());
-        Assert.True(doc.RootElement.GetProperty("allGood").GetBoolean());
-        Assert.Equal(91.5, doc.RootElement.GetProperty("overallScore").GetDouble());
+        string html = await resp.Content.ReadAsStringAsync();
+        Assert.Contains("hudCanvas", html);
+        Assert.Contains("pFrame", html);
+        Assert.Contains("pDist", html);
+        Assert.Contains("pLevel", html);
+        Assert.Contains("pFocus", html);
+        Assert.Contains("pSteady", html);
+        Assert.Contains("navigator.mediaDevices.getUserMedia", html);
+        Assert.Contains(_server.SessionToken, html);
 
-        Assert.NotNull(capturedPath);
-        Assert.True(File.Exists(capturedPath));
-        Assert.Equal("0.5x Macro", capturedLens);
+        // Session cookie automatically authorizes subsequent API call
+        using var statusResp = await client.GetAsync("/api/status");
+        Assert.Equal(HttpStatusCode.OK, statusResp.StatusCode);
     }
 
     [Fact]
-    public async Task RemoteStepFinishAndVideoEndpoints_TriggerCallbacksAndSaveVideo()
+    public async Task TelemetryCommandUploadAndSweepEndpoints_WorkWithSessionTokenHeader()
     {
         await _server.StartAsync(0);
-        string? lastDirection = null;
-        bool finishCalled = false;
-        string? videoPath = null;
 
-        _server.RemoteStepRequested += d => lastDirection = d;
-        _server.RemoteFinishRequested += () => finishCalled = true;
-        _server.VideoCaptured += (p, _) => videoPath = p;
+        PhoneAlignmentTelemetry? lastTelemetry = null;
+        PhoneCaptureReceivedEventArgs? lastCapture = null;
+        PhoneVideoRecordedEventArgs? lastVideo = null;
+        string? sweepLens = null;
 
-        using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{_server.HttpPort}/") };
+        _server.TelemetryReceived += (_, t) => lastTelemetry = t;
+        _server.PhotoCaptured += (_, c) => lastCapture = c;
+        _server.VideoRecorded += (_, v) => lastVideo = v;
+        _server.RemoteSweepRequested += (_, lens) => sweepLens = lens;
 
-        using var stepResp = await client.PostAsync("/api/step?direction=next", content: null);
-        Assert.Equal(HttpStatusCode.OK, stepResp.StatusCode);
-        Assert.Equal("next", lastDirection);
+        _server.UpdateActiveTarget("cand-1", "ClearType RGB", "Running", activeStep: 3, progressText: "1 of 6");
+        long trig = _server.QueueRemoteCaptureTrigger("cand-1", "ClearType RGB");
 
-        using var finishResp = await client.PostAsync("/api/finish", content: null);
-        Assert.Equal(HttpStatusCode.OK, finishResp.StatusCode);
-        Assert.True(finishCalled);
+        using var client = new HttpClient { BaseAddress = new Uri(_server.LocalLoopbackUrl) };
+        client.DefaultRequestHeaders.Add("X-OledLens-Token", _server.SessionToken);
 
-        using var videoForm = new MultipartFormDataContent();
+        // 1. Pending command
+        string cmdJson = await client.GetStringAsync("/api/pending-command");
+        using var cmdDoc = JsonDocument.Parse(cmdJson);
+        Assert.True(cmdDoc.RootElement.GetProperty("hasCommand").GetBoolean());
+        Assert.Equal(trig, cmdDoc.RootElement.GetProperty("triggerId").GetInt64());
+        Assert.Equal("ClearType RGB", cmdDoc.RootElement.GetProperty("configLabel").GetString());
+
+        // 2. Telemetry
+        string telBody = JsonSerializer.Serialize(new PhoneAlignmentTelemetry
+        {
+            IsConnected = true,
+            IsAligned = true,
+            FrameOk = true,
+            DistanceOk = true,
+            LevelOk = true,
+            FocusOk = true,
+            SteadyOk = true,
+            CornersFound = 4,
+            FillPercent = 65.0,
+            ActiveLens = "0.5x Macro",
+            GuidanceText = "Aligned!"
+        });
+        using var telResp = await client.PostAsync("/api/telemetry", new StringContent(telBody, Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, telResp.StatusCode);
+        Assert.NotNull(lastTelemetry);
+        Assert.True(lastTelemetry!.IsAligned);
+        Assert.Equal("0.5x Macro", lastTelemetry.ActiveLens);
+
+        // 3. Photo upload
+        using var photoForm = new MultipartFormDataContent();
+        var jpgContent = new ByteArrayContent([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0xFF, 0xD9]);
+        jpgContent.Headers.ContentType = MediaTypeHeaderValue.Parse("image/jpeg");
+        photoForm.Add(jpgContent, "file", "hud-capture.jpg");
+        photoForm.Add(new StringContent("cand-1"), "configId");
+        photoForm.Add(new StringContent("0.5x Macro"), "lensLabel");
+
+        using var upResp = await client.PostAsync("/api/upload", photoForm);
+        Assert.Equal(HttpStatusCode.OK, upResp.StatusCode);
+        Assert.NotNull(lastCapture);
+        Assert.True(File.Exists(lastCapture!.FilePath));
+        Assert.Equal("0.5x Macro", lastCapture.LensLabel);
+
+        // 4. Video upload
+        using var vidForm = new MultipartFormDataContent();
         var vidContent = new ByteArrayContent([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
-        vidContent.Headers.ContentType = MediaTypeHeaderValue.Parse("video/quicktime");
-        videoForm.Add(vidContent, "file", "sweep.mov");
+        vidContent.Headers.ContentType = MediaTypeHeaderValue.Parse("video/mp4");
+        vidForm.Add(vidContent, "file", "oled-scan.mp4");
+        vidForm.Add(new StringContent("0.5x Macro"), "lensLabel");
 
-        using var vidResp = await client.PostAsync("/api/upload-video", videoForm);
+        using var vidResp = await client.PostAsync("/api/upload-video", vidForm);
         Assert.Equal(HttpStatusCode.OK, vidResp.StatusCode);
-        Assert.NotNull(videoPath);
-        Assert.True(File.Exists(videoPath));
+        Assert.NotNull(lastVideo);
+        Assert.True(File.Exists(lastVideo!.FilePath));
+
+        // 5. Remote sweep request
+        using var sweepResp = await client.PostAsync(
+            "/api/request-sweep",
+            new StringContent("""{"activeLens":"Telephoto 3x"}""", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, sweepResp.StatusCode);
+        Assert.Equal("Telephoto 3x", sweepLens);
     }
 }

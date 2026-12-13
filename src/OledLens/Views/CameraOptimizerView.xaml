@@ -35,7 +35,7 @@
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
 
-                    <!-- iPhone Plain-HTTP Companion & USB Import Card -->
+                    <!-- iPhone Cloudflare HTTPS Companion & USB Import Card -->
                     <Border Grid.Column="0" Style="{StaticResource CardStyle}" Padding="14">
                         <Grid>
                             <Grid.ColumnDefinitions>
@@ -45,15 +45,16 @@
 
                             <StackPanel Margin="0,0,14,0">
                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                                    <TextBlock Text="iPhone Camera Companion (Plain HTTP)" FontSize="14.5" FontWeight="SemiBold" />
+                                    <TextBlock Text="iPhone Camera HUD (Cloudflare HTTPS)" FontSize="14.5" FontWeight="SemiBold" />
                                     <Border Margin="10,0,0,0" Padding="6,2" CornerRadius="4" Background="#173245"
-                                            Visibility="{Binding IsServerRunning, Converter={StaticResource BoolToVis}}">
-                                        <TextBlock Text="HTTP LIVE" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" />
+                                            Visibility="{Binding IsTunnelReady, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="HTTPS LIVE" FontSize="9.5" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" />
                                     </Border>
                                 </StackPanel>
 
+                                <TextBlock Text="{Binding TunnelStatusText}" FontSize="11.5" Foreground="{StaticResource WarningBrush}" Margin="0,0,0,2" />
                                 <TextBlock Text="{Binding PhoneConnectionText}" FontSize="11.5" Foreground="{StaticResource SuccessBrush}" />
-                                <TextBlock Text="{Binding UsbStatusText}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,8" />
+                                <TextBlock Text="{Binding PhoneActiveLens, StringFormat='Active Lens: {0}'}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,8" />
 
                                 <WrapPanel Margin="0,0,0,8">
                                     <Button Style="{StaticResource PrimaryButtonStyle}"
@@ -63,14 +64,17 @@
                                     <Button Content="Stop"
                                             Command="{Binding StopServerCommand}"
                                             Padding="9,5" FontSize="11.5" Margin="0,0,6,4" />
+                                    <Button Content="Reconnect Tunnel"
+                                            Command="{Binding RetryTunnelCommand}"
+                                            Padding="9,5" FontSize="11.5" Margin="0,0,6,4" />
                                     <Button Content="Refresh USB"
                                             Command="{Binding RefreshUsbStatusCommand}"
                                             Padding="9,5" FontSize="11.5" Margin="0,0,0,4" />
                                 </WrapPanel>
 
                                 <TextBlock FontSize="11" Foreground="{StaticResource TextMutedBrush}" Margin="0,0,0,8">
-                                    <Run Text="HTTP URL: " />
-                                    <Run Text="{Binding HttpUrl, Mode=OneWay}" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <Run Text="Tunnel URL: " />
+                                    <Run Text="{Binding DisplayTunnelUrl, Mode=OneWay}" Foreground="{StaticResource TextPrimaryBrush}" />
                                 </TextBlock>
 
                                 <WrapPanel>
@@ -94,14 +98,14 @@
                                     VerticalAlignment="Center">
                                 <Grid>
                                     <Image Source="{Binding QrCodeBitmap}" Stretch="Uniform" />
-                                    <TextBlock Text="Start Server&#x0a;to show QR"
+                                    <TextBlock Text="Starting HTTPS&#x0a;tunnel..."
                                                Foreground="#333333"
                                                FontSize="11.5"
                                                FontWeight="SemiBold"
                                                TextAlignment="Center"
                                                HorizontalAlignment="Center"
                                                VerticalAlignment="Center"
-                                               Visibility="{Binding IsServerRunning, Converter={StaticResource InvertedBoolToVis}}" />
+                                               Visibility="{Binding IsTunnelReady, Converter={StaticResource InvertedBoolToVis}}" />
                                 </Grid>
                             </Border>
                         </Grid>
@@ -177,11 +181,11 @@
                                         Command="{Binding OpenTargetWindowCommand}"
                                         Padding="10,6" FontSize="12" Margin="0,0,6,0" />
                                 <Button Style="{StaticResource PrimaryButtonStyle}"
-                                        Content="Start Guided Calibration"
-                                        Command="{Binding StartGuidedSessionCommand}"
+                                        Content="Run Auto-Sweep"
+                                        Command="{Binding RunAutoSweepCommand}"
                                         Padding="12,6" FontSize="12" Margin="0,0,6,0" />
                                 <Button Content="Cancel"
-                                        Command="{Binding CancelSessionCommand}"
+                                        Command="{Binding CancelSweepCommand}"
                                         Padding="10,6" FontSize="12" />
                             </WrapPanel>
 
